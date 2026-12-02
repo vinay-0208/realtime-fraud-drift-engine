@@ -1,0 +1,84 @@
+groups:
+  - name: fraud_api_sla
+    interval: 15s
+    rules:
+      - alert: FraudAPILatencyP99Critical
+        expr: histogram_quantile(0.99, sum(rate(fraud_score_latency_seconds_bucket[5m])) by (le)) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+          component: api
+        annotations:
+          summary: "Fraud API p99 scoring latency exceeds 50ms SLA"
+          description: "Observed p99 latency is {{ $value | humanizeDuration }} (> 50ms) over the last 5m."
+
+      - alert: FraudBlockRateSpike
+        expr: >
+          (
+            sum(rate(fraud_decision_outcomes_total{decision="BLOCK"}[15m]))
+            /
+            clamp_min(sum(rate(fraud_decision_outcomes_total[15m])), 1e-9)
+          ) > 0.03
+        for: 5m
+        labels:
+          severity: warning
+          component: decisioning
+        annotations:
+          summary: "Fraud BLOCK decision rate spiked above 3.0%"
+          description: "Rolling 15m BLOCK rate is {{ $value | humanizePercentage }}; check upstream feature corruption or active attack surge."
+
+      - alert: FraudBlockRateDropToZero
+        expr: >
+          sum(rate(fraud_decision_outcomes_total[15m])) > 0.1
+          and
+          sum(rate(fraud_decision_outcomes_total{decision="BLOCK"}[15m])) == 0
+        for: 15m
+        labels:
+          severity: warning
+          component: decisioning
+        annotations:
+          summary: "Fraud BLOCK decision rate dropped to 0.0%"
+          description: "No BLOCK decisions recorded for 15 minutes despite active scoring traffic."
+
+      - alert: FraudRedisFallbackActive
+        expr: increase(fraud_redis_fallback_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: feature_store
+        annotations:
+          summary: "Redis feature store fallback triggered"
+          description: "{{ $value }} scoring requests fell back to cold-start velocity priors in the last 5m."
+
+  - name: fraud_data_drift
+    interval: 30s
+    rules:
+      - alert: FraudDataDriftWarning
+        expr: fraud_drift_psi_score >= 0.10 and fraud_drift_psi_score <= 0.25
+        for: 5m
+        labels:
+          severity: warning
+          component: drift_worker
+        annotations:
+          summary: "Moderate distribution shift detected for {{ $labels.feature }}"
+          description: "Feature {{ $labels.feature }} PSI is {{ $value | printf \"%.4f\" }} (warning range 0.10-0.25)."
+
+      - alert: FraudDataDriftCritical
+        expr: fraud_drift_psi_score > 0.25
+        for: 1m
+        labels:
+          severity: critical
+          component: drift_worker
+        annotations:
+          summary: "CRITICAL Data Drift detected for {{ $labels.feature }} (PSI > 0.25)"
+          description: "Feature {{ $labels.feature }} PSI reached {{ $value | printf \"%.4f\" }} (> 0.25 threshold). Investigate covariate/concept shift and consider recalibration."
+
+      - alert: FraudKSDriftSignificant
+        expr: fraud_drift_ks_pvalue < 0.01
+        for: 5m
+        labels:
+          severity: warning
+          component: drift_worker
+        annotations:
+          summary: "Significant KS distribution shift detected for {{ $labels.feature }}"
+          description: "Two-sample KS test p-value for {{ $labels.feature }} is {{ $value | printf \"%.5f\" }} (< 0.01)."

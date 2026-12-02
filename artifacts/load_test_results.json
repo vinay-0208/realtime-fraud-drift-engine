@@ -1,0 +1,29 @@
+{
+  "total_requests": 200,
+  "concurrency": 4,
+  "wall_time_sec": 1.742,
+  "achieved_rps": 114.78,
+  "error_count": 0,
+  "error_rate": 0.0,
+  "status_counts": {
+    "200": 200
+  },
+  "decisions": {
+    "APPROVE": 200
+  },
+  "client_latency_ms": {
+    "avg": 34.218,
+    "p50": 22.375,
+    "p95": 57.991,
+    "p99": 189.141,
+    "max": 255.241
+  },
+  "server_latency_ms": {
+    "avg": 19.423,
+    "p50": 16.535,
+    "p95": 27.168,
+    "p99": 29.182,
+    "max": 30.296
+  },
+  "mode": "http:http://host.docker.internal:8000/score"
+}

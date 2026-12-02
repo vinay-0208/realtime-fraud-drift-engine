@@ -1,0 +1,11 @@
+{
+  "tau_challenge": 0.027373,
+  "tau_block": 0.05,
+  "max_block_fpr": 0.01,
+  "max_challenge_fpr": 0.05,
+  "fraud_loss": 250.0,
+  "false_block_cost": 15.0,
+  "challenge_cost": 2.0,
+  "challenge_catch_rate": 0.85,
+  "model_version": "xgboost-iforest-sigmoid-v1.0.0"
+}

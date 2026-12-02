@@ -1,0 +1,248 @@
+"""Online atomic Redis ZSET sliding-window feature store.
+
+Executes a single pipelined MULTI/EXEC round-trip per transaction to prune expired
+members, fetch exact `[t - delta_t, t)` causal history for entity/merchant/device
+keys, insert the current event, and refresh TTLs. Enforces strict timeout guardrails
+so Redis latency spikes degrade gracefully to cold-start priors without failing
+payment scoring requests.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import redis
+
+from src.config import Settings
+from src.features.spec import (
+    AUX_ZSET_TTL_SEC,
+    ENTITY_ZSET_TTL_SEC,
+    IDEMPOTENCY_TTL_SEC,
+    WINDOW_1H_SEC,
+    WINDOW_30D_SEC,
+    FeatureSpec,
+    cold_start_velocity_features,
+    compute_velocity_from_history,
+    decode_entity_member_amount,
+    device_zset_key,
+    encode_entity_member,
+    entity_zset_key,
+    idempotency_cache_key,
+    merchant_zset_key,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class OnlineVelocityResult:
+    """Result of an online velocity lookup + update operation."""
+
+    features: dict[str, float]
+    redis_fallback: bool = False
+    fallback_reason: str | None = None
+    redis_latency_ms: float = 0.0
+
+
+class RedisFeatureStore:
+    """Single-round-trip Redis ZSET feature store with idempotency and fallback guardrails."""
+
+    def __init__(
+        self,
+        client: redis.Redis,
+        spec: FeatureSpec | None = None,
+        entity_ttl_sec: int = ENTITY_ZSET_TTL_SEC,
+        aux_ttl_sec: int = AUX_ZSET_TTL_SEC,
+        idempotency_ttl_sec: int = IDEMPOTENCY_TTL_SEC,
+    ) -> None:
+        self._client = client
+        self.spec = spec or FeatureSpec()
+        self.entity_ttl_sec = int(entity_ttl_sec)
+        self.aux_ttl_sec = int(aux_ttl_sec)
+        self.idempotency_ttl_sec = int(idempotency_ttl_sec)
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        spec: FeatureSpec | None = None,
+    ) -> RedisFeatureStore:
+        """Create a pooled Redis client configured with the strict 8ms socket timeout."""
+        pool = redis.ConnectionPool(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            db=settings.redis_db,
+            password=settings.redis_password or None,
+            max_connections=settings.redis_max_connections,
+            socket_timeout=settings.redis_socket_timeout_sec,
+            socket_connect_timeout=settings.redis_connect_timeout_sec,
+            retry_on_timeout=False,
+        )
+        client = redis.Redis(connection_pool=pool)
+        return cls(
+            client=client,
+            spec=spec,
+            entity_ttl_sec=settings.redis_entity_ttl_sec,
+            aux_ttl_sec=settings.redis_aux_ttl_sec,
+            idempotency_ttl_sec=settings.redis_idempotency_ttl_sec,
+        )
+
+    @property
+    def client(self) -> redis.Redis:
+        return self._client
+
+    def ping(self) -> bool:
+        """Return True if Redis responds to PING within configured timeout."""
+        try:
+            return bool(self._client.ping())
+        except redis.RedisError:
+            return False
+
+    def close(self) -> None:
+        """Close underlying Redis connection pool cleanly."""
+        try:
+            self._client.close()
+        except Exception:
+            logger.debug("Ignoring Redis close error during shutdown.", exc_info=True)
+
+    def get_idempotent_response(self, transaction_id: str) -> bytes | None:
+        """Fetch cached serialized decision payload for a duplicate transaction retry."""
+        try:
+            cached = self._client.get(idempotency_cache_key(transaction_id))
+            if cached is None:
+                return None
+            return cached.encode("utf-8") if isinstance(cached, str) else bytes(cached)
+        except redis.RedisError:
+            return None
+
+    def set_idempotent_response(
+        self,
+        transaction_id: str,
+        payload_bytes: bytes | str,
+        ttl_sec: int | None = None,
+    ) -> bool:
+        """Store serialized decision payload under `idem:{transaction_id}` with 60s TTL."""
+        ttl = self.idempotency_ttl_sec if ttl_sec is None else int(ttl_sec)
+        try:
+            self._client.set(idempotency_cache_key(transaction_id), payload_bytes, ex=ttl)
+            return True
+        except redis.RedisError:
+            return False
+
+    def fetch_and_update_velocity(
+        self,
+        transaction_id: str,
+        entity_id: str,
+        event_timestamp: float,
+        amount: float,
+        merchant_id: str = "unknown_merchant",
+        device_id: str = "unknown_device",
+        record_event: bool = True,
+    ) -> OnlineVelocityResult:
+        """Atomically fetch `[t - delta_t, t)` causal history and insert current event.
+
+        Uses a single MULTI/EXEC pipeline round-trip. Any Redis timeout or connection
+        error degrades gracefully to `cold_start_velocity_features(self.spec)`.
+        """
+        t0 = time.perf_counter()
+        t = float(event_timestamp)
+        amt = float(amount)
+
+        ekey = entity_zset_key(entity_id)
+        mkey = merchant_zset_key(merchant_id)
+        dkey = device_zset_key(device_id)
+
+        min_30d = t - WINDOW_30D_SEC
+        min_1h = t - WINDOW_1H_SEC
+        excl_t = f"({t!r}"
+        excl_min_30d = f"({min_30d!r}"
+        excl_min_1h = f"({min_1h!r}"
+
+        try:
+            pipe = self._client.pipeline(transaction=True)
+
+            # 1. Entity 30d sorted set: prune strictly < t-30d, fetch [t-30d, t), then insert
+            if record_event:
+                pipe.zremrangebyscore(ekey, "-inf", excl_min_30d)
+            pipe.zrangebyscore(ekey, min_30d, excl_t, withscores=True)
+            if record_event:
+                pipe.zadd(ekey, {encode_entity_member(transaction_id, amt): t})
+                pipe.expire(ekey, self.entity_ttl_sec)
+
+            # 2. Merchant 1h sorted set: prune < t-1h, count [t-1h, t), then insert
+            if record_event:
+                pipe.zremrangebyscore(mkey, "-inf", excl_min_1h)
+            pipe.zcount(mkey, min_1h, excl_t)
+            if record_event:
+                pipe.zadd(mkey, {transaction_id: t})
+                pipe.expire(mkey, self.aux_ttl_sec)
+
+            # 3. Device 1h sorted set: prune < t-1h, count [t-1h, t), then insert
+            if record_event:
+                pipe.zremrangebyscore(dkey, "-inf", excl_min_1h)
+            pipe.zcount(dkey, min_1h, excl_t)
+            if record_event:
+                pipe.zadd(dkey, {transaction_id: t})
+                pipe.expire(dkey, self.aux_ttl_sec)
+
+            results: list[Any] = pipe.execute()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+            if record_event:
+                raw_entity_events = results[1]
+                merchant_count_1h = int(results[5])
+                device_count_1h = int(results[9])
+            else:
+                raw_entity_events = results[0]
+                merchant_count_1h = int(results[1])
+                device_count_1h = int(results[2])
+
+            prior_events = [
+                (float(score), decode_entity_member_amount(member))
+                for member, score in raw_entity_events
+            ]
+            features = compute_velocity_from_history(
+                event_timestamp=t,
+                amount=amt,
+                prior_entity_events=prior_events,
+                merchant_tx_count_1h=merchant_count_1h,
+                device_tx_count_1h=device_count_1h,
+                spec=self.spec,
+            )
+            return OnlineVelocityResult(
+                features=features,
+                redis_fallback=False,
+                fallback_reason=None,
+                redis_latency_ms=elapsed_ms,
+            )
+
+        except redis.TimeoutError as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.warning("Redis feature lookup timed out (%.2fms): %s", elapsed_ms, exc)
+            return OnlineVelocityResult(
+                features=cold_start_velocity_features(self.spec),
+                redis_fallback=True,
+                fallback_reason="timeout",
+                redis_latency_ms=elapsed_ms,
+            )
+        except redis.ConnectionError as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.warning("Redis connection error (%.2fms): %s", elapsed_ms, exc)
+            return OnlineVelocityResult(
+                features=cold_start_velocity_features(self.spec),
+                redis_fallback=True,
+                fallback_reason="connection_error",
+                redis_latency_ms=elapsed_ms,
+            )
+        except redis.RedisError as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.warning("Redis error during velocity fetch (%.2fms): %s", elapsed_ms, exc)
+            return OnlineVelocityResult(
+                features=cold_start_velocity_features(self.spec),
+                redis_fallback=True,
+                fallback_reason="redis_error",
+                redis_latency_ms=elapsed_ms,
+            )

@@ -1,0 +1,124 @@
+{
+  "mode": "standalone",
+  "injected_transactions": 1000,
+  "amount_multiplier": 4.0,
+  "decisions": {
+    "APPROVE": 620,
+    "CHALLENGE_2FA": 24,
+    "BLOCK": 356
+  },
+  "drift_report": {
+    "run_id": "eda043a3-fd58-4a30-ac14-b787cd65028f",
+    "evaluated_at_utc": "2026-12-02T15:32:44.534850+00:00",
+    "model_version": "xgboost-iforest-sigmoid-v1.0.0",
+    "sample_size": 1000,
+    "reference_size": 9000,
+    "dataset_drift_detected": true,
+    "drifted_feature_share": 0.888889,
+    "critical_alert_features": [
+      "amount",
+      "tx_count_10m",
+      "tx_count_1h",
+      "tx_amount_sum_1h",
+      "tx_amount_avg_30d",
+      "time_since_last_tx_sec",
+      "anomaly_score",
+      "risk_score"
+    ],
+    "warning_features": [
+      "ratio_to_30d_user_avg"
+    ],
+    "features": [
+      {
+        "feature_name": "amount",
+        "psi_score": 11.733718,
+        "ks_statistic": 0.931556,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 8.639131,
+        "evidently_drifted": true,
+        "severity": "CRITICAL",
+        "alert_triggered": true
+      },
+      {
+        "feature_name": "ratio_to_30d_user_avg",
+        "psi_score": 0.187913,
+        "ks_statistic": 0.171111,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 0.156978,
+        "evidently_drifted": false,
+        "severity": "WARNING",
+        "alert_triggered": false
+      },
+      {
+        "feature_name": "tx_count_10m",
+        "psi_score": 9.783576,
+        "ks_statistic": 0.926444,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 8.55985,
+        "evidently_drifted": true,
+        "severity": "CRITICAL",
+        "alert_triggered": true
+      },
+      {
+        "feature_name": "tx_count_1h",
+        "psi_score": 12.572096,
+        "ks_statistic": 0.898111,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 7.739564,
+        "evidently_drifted": true,
+        "severity": "CRITICAL",
+        "alert_triggered": true
+      },
+      {
+        "feature_name": "tx_amount_sum_1h",
+        "psi_score": 13.626616,
+        "ks_statistic": 0.935667,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 7.342594,
+        "evidently_drifted": true,
+        "severity": "CRITICAL",
+        "alert_triggered": true
+      },
+      {
+        "feature_name": "tx_amount_avg_30d",
+        "psi_score": 9.574194,
+        "ks_statistic": 0.881333,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 8.435741,
+        "evidently_drifted": true,
+        "severity": "CRITICAL",
+        "alert_triggered": true
+      },
+      {
+        "feature_name": "time_since_last_tx_sec",
+        "psi_score": 11.11285,
+        "ks_statistic": 0.929667,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 1.858256,
+        "evidently_drifted": true,
+        "severity": "CRITICAL",
+        "alert_triggered": true
+      },
+      {
+        "feature_name": "anomaly_score",
+        "psi_score": 23.045163,
+        "ks_statistic": 0.982889,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 15.04609,
+        "evidently_drifted": true,
+        "severity": "CRITICAL",
+        "alert_triggered": true
+      },
+      {
+        "feature_name": "risk_score",
+        "psi_score": 12.433823,
+        "ks_statistic": 0.982889,
+        "ks_pvalue": 0.0,
+        "evidently_psi": 1.835791,
+        "evidently_drifted": true,
+        "severity": "CRITICAL",
+        "alert_triggered": true
+      }
+    ]
+  }
+}

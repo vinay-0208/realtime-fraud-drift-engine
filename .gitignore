@@ -5,3 +5,13 @@ venv/
 .env
 .vscode/
 .idea/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+data/raw/
+artifacts/*.joblib
+artifacts/*.txt
+artifacts/*.parquet
+artifacts/*.pkl
