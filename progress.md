@@ -3,7 +3,7 @@
 ## Session: 2026-12-02
 
 ### Current Status
-- **Phase:** Milestones 1–5 Complete — Ready for Milestone 6
+- **Phase:** ALL 6 MILESTONES COMPLETE
 - **Started:** 2026-12-02
 
 ### Milestone 1 — Actions Taken
@@ -98,3 +98,15 @@
 | Drift simulation (1,000 shifted txns) | `.\scripts\inject-drift.ps1 --standalone --count 1000` | `PSI > 0.25` & `KS p < 0.01` CRITICAL alerts | `dataset_drift=True`, `8` CRITICAL alerts (`amount` PSI=11.73, `tx_count_10m` PSI=9.78, `anomaly_score` PSI=23.05, `risk_score` PSI=12.43, all `KS p=0.000000`), block rate spiked to `35.6%` -> persisted `artifacts/drift_simulation_results.json` | PASS |
 | Static lint (`ruff`) | `docker run --rm -v "${PWD}:/app" -w /app fraud-engine:py311 ruff check src tests scripts` | 0 errors | `All checks passed!` | PASS |
 | Grafana dashboard JSON | `json.loads(fraud_engine_overview.json)` | Valid JSON | `Grafana dashboard valid panels: 7` | PASS |
+
+### Live Deployment & Milestone 6 — Actions Taken & Final Verification
+- Launched all 6 services (`fraud-api`, `fraud-drift-worker`, `fraud-redis`, `fraud-postgres`, `fraud-prometheus`, `fraud-grafana`) via `.\scripts\up.ps1`; fixed `python -m src.drift.worker` Prometheus `CollectorRegistry` double-import bug in `src/drift/__init__.py` via lazy `__getattr__` exports.
+- Verified live `POST /score` (`APPROVE` risk `0.000226` & `BLOCK` risk `0.963391` with top-3 TreeSHAP reason codes), live 200-req HTTP load burst (`114.78 RPS`, `0` errors, server `p99=29.18ms`), and live 500-txn drift injection populating PostgreSQL (`722` audit rows) -> Evidently AI drift worker (`PSI > 0.25` across all 9 features) -> Prometheus/Grafana alerts.
+- Authored recruiter-ready `README.md` with Mermaid system architecture diagram, one-command quickstart (Makefile + PowerShell), API contract, measured Milestone 3–5 benchmark tables, and 4 documented Production Failure Modes & Guardrails.
+
+| Final Check | Command | Actual | Status |
+|---|---|---|---|
+| Full pytest regression suite | `.\scripts\test.ps1` | `21 passed in 12.36s` | PASS |
+| Static lint (`ruff`) | `docker run --rm -v "${PWD}:/app" -w /app fraud-engine:py311 ruff check src tests scripts` | `All checks passed!` | PASS |
+| Compose validation | `docker compose --env-file .env.example config --quiet` | Exit 0 (`docker-compose.yml valid`) | PASS |
+| Live stack health | `docker compose --env-file .env ps` | All 6 containers Up / healthy | PASS |
