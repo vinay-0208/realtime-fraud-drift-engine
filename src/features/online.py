@@ -57,8 +57,10 @@ class RedisFeatureStore:
         entity_ttl_sec: int = ENTITY_ZSET_TTL_SEC,
         aux_ttl_sec: int = AUX_ZSET_TTL_SEC,
         idempotency_ttl_sec: int = IDEMPOTENCY_TTL_SEC,
+        ping_client: redis.Redis | None = None,
     ) -> None:
         self._client = client
+        self._ping_client = ping_client if ping_client is not None else client
         self.spec = spec or FeatureSpec()
         self.entity_ttl_sec = int(entity_ttl_sec)
         self.aux_ttl_sec = int(aux_ttl_sec)
@@ -70,24 +72,36 @@ class RedisFeatureStore:
         settings: Settings,
         spec: FeatureSpec | None = None,
     ) -> RedisFeatureStore:
-        """Create a pooled Redis client with strict 1s socket/connect timeouts and no retry-on-timeout."""
+        """Create pooled Redis clients: fail-fast timeouts for scoring, 1.0s timeouts for /health ping."""
         pool = redis.ConnectionPool(
             host=settings.redis_host,
             port=settings.redis_port,
             db=settings.redis_db,
             password=settings.redis_password or None,
             max_connections=settings.redis_max_connections,
+            socket_timeout=settings.redis_socket_timeout_sec,
+            socket_connect_timeout=settings.redis_connect_timeout_sec,
+            retry_on_timeout=False,
+        )
+        ping_pool = redis.ConnectionPool(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            db=settings.redis_db,
+            password=settings.redis_password or None,
+            max_connections=4,
             socket_connect_timeout=1.0,
             socket_timeout=1.0,
             retry_on_timeout=False,
         )
         client = redis.Redis(connection_pool=pool)
+        ping_client = redis.Redis(connection_pool=ping_pool)
         return cls(
             client=client,
             spec=spec,
             entity_ttl_sec=settings.redis_entity_ttl_sec,
             aux_ttl_sec=settings.redis_aux_ttl_sec,
             idempotency_ttl_sec=settings.redis_idempotency_ttl_sec,
+            ping_client=ping_client,
         )
 
     @property
@@ -95,20 +109,29 @@ class RedisFeatureStore:
         return self._client
 
     def ping(self) -> bool:
-        """Return True if Redis responds to PING within configured timeout."""
+        """Return True if Redis responds to PING within configured 1.0s timeout."""
         try:
-            return bool(self._client.ping())
+            return bool(self._ping_client.ping())
         except (redis.RedisError, TimeoutError, OSError):
             return False
 
     def close(self) -> None:
-        """Close underlying Redis connection pool cleanly."""
+        """Close underlying Redis connection pools cleanly."""
         try:
             self._client.close()
         except Exception:
             logger.debug("Ignoring Redis close error during shutdown.", exc_info=True)
+        if self._ping_client is not self._client:
+            try:
+                self._ping_client.close()
+            except Exception:
+                logger.debug("Ignoring Redis ping pool close error during shutdown.", exc_info=True)
 
-    def get_idempotent_response(self, transaction_id: str) -> bytes | None:
+    def get_idempotent_response(
+        self,
+        transaction_id: str,
+        raise_on_error: bool = False,
+    ) -> bytes | None:
         """Fetch cached serialized decision payload for a duplicate transaction retry."""
         try:
             cached = self._client.get(idempotency_cache_key(transaction_id))
@@ -116,6 +139,8 @@ class RedisFeatureStore:
                 return None
             return cached.encode("utf-8") if isinstance(cached, str) else bytes(cached)
         except redis.RedisError:
+            if raise_on_error:
+                raise
             return None
 
     def set_idempotent_response(
@@ -155,11 +180,13 @@ class RedisFeatureStore:
         mkey = merchant_zset_key(merchant_id)
         dkey = device_zset_key(device_id)
 
+        # Clamp prune cutoff to server wall-clock so future-dated clock skew cannot wipe 30d history
+        prune_ref = min(t, time.time())
         min_30d = t - WINDOW_30D_SEC
         min_1h = t - WINDOW_1H_SEC
         excl_t = f"({t!r}"
-        excl_min_30d = f"({min_30d!r}"
-        excl_min_1h = f"({min_1h!r}"
+        excl_min_30d = f"({(prune_ref - WINDOW_30D_SEC)!r}"
+        excl_min_1h = f"({(prune_ref - WINDOW_1H_SEC)!r}"
 
         try:
             pipe = self._client.pipeline(transaction=True)

@@ -93,15 +93,20 @@ def test_health_endpoint_states(trained_artifacts_dir: Path, tmp_path: Path) -> 
 
 
 def test_health_returns_fast_degraded_when_redis_paused(trained_artifacts_dir: Path) -> None:
-    """Verify Redis client uses 1s strict timeouts and /health returns degraded 200 quickly under SIGSTOP hang."""
-    # 1. Verify RedisFeatureStore.from_settings enforces strict 1s connect/socket timeouts & no retry
+    """Verify Redis scoring/ping timeout separation and fast degraded /health 200 under SIGSTOP hang."""
+    # 1. Verify RedisFeatureStore.from_settings uses settings timeouts for scoring and 1.0s for ping
     settings = Settings(artifacts_dir=trained_artifacts_dir)
     pooled_store = RedisFeatureStore.from_settings(settings)
     try:
         conn_kwargs = pooled_store.client.connection_pool.connection_kwargs
-        assert conn_kwargs["socket_connect_timeout"] == 1.0
-        assert conn_kwargs["socket_timeout"] == 1.0
+        assert conn_kwargs["socket_connect_timeout"] == settings.redis_connect_timeout_sec
+        assert conn_kwargs["socket_timeout"] == settings.redis_socket_timeout_sec
         assert conn_kwargs["retry_on_timeout"] is False
+
+        ping_kwargs = pooled_store._ping_client.connection_pool.connection_kwargs
+        assert ping_kwargs["socket_connect_timeout"] == 1.0
+        assert ping_kwargs["socket_timeout"] == 1.0
+        assert ping_kwargs["retry_on_timeout"] is False
     finally:
         pooled_store.close()
 
@@ -275,8 +280,9 @@ def test_redis_timeout_fallback_and_circuit_breaker(trained_artifacts_dir: Path)
             assert data["redis_fallback"] is True
             assert data["decision"] in {"APPROVE", "CHALLENGE_2FA", "BLOCK"}
 
-        # Pipeline should have been invoked exactly 5 times (circuit breaker blocked calls 6 & 7)
-        assert failing_redis.pipeline.call_count == 5
+        # Idempotency check trips breaker on first 5 calls without waiting a second time on pipeline
+        assert failing_redis.get.call_count == 5
+        assert failing_redis.pipeline.call_count == 0
 
         metrics_resp = client.get("/metrics")
         assert metrics_resp.status_code == 200
@@ -292,7 +298,7 @@ def test_redis_timeout_fallback_and_circuit_breaker(trained_artifacts_dir: Path)
 
 
 def test_validation_rejects_invalid_payloads(trained_artifacts_dir: Path) -> None:
-    """Negative amounts and missing required fields return HTTP 422."""
+    """Negative amounts and missing required fields return HTTP 422 and increment 422 metrics."""
     client, _, _ = _make_client(trained_artifacts_dir)
     with client:
         r_neg = client.post(
@@ -305,6 +311,8 @@ def test_validation_rejects_invalid_payloads(trained_artifacts_dir: Path) -> Non
             },
         )
         assert r_neg.status_code == 422
+        metrics_text = client.get("/metrics").text
+        assert 'fraud_score_requests_total{status="422"}' in metrics_text
 
 
 def test_end_to_end_sub_50ms_p99_latency(trained_artifacts_dir: Path) -> None:

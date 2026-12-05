@@ -177,3 +177,22 @@ def test_drift_worker_updates_prometheus_gauges_and_persists_report(
     )
     assert skipped is None
     assert tiny_repo.persisted_reports == []
+
+
+def test_drift_evaluator_handles_all_null_column_without_dropping_healthy_features(
+    reference_baseline_df: pd.DataFrame,
+) -> None:
+    """An all-NULL column in production must not drop rows for other healthy monitored features."""
+    cur = reference_baseline_df.sample(n=300, random_state=7).copy().reset_index(drop=True)
+    cur["anomaly_score"] = np.nan
+
+    report = evaluate_drift(
+        reference_df=reference_baseline_df,
+        current_df=cur,
+        monitored_features=DEFAULT_MONITORED_FEATURES,
+        model_version="test-v1",
+    )
+    evaluated_names = {f.feature_name for f in report.features}
+    assert "anomaly_score" not in evaluated_names
+    assert "amount" in evaluated_names
+    assert report.sample_size == 300

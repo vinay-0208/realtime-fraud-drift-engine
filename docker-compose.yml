@@ -14,7 +14,7 @@ services:
       - "60"
       - "1000"
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -38,7 +38,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-fraud_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
@@ -71,12 +71,13 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       ARTIFACTS_DIR: /app/artifacts
       API_WORKERS: ${API_WORKERS:-4}
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus_multiproc
     command:
       - sh
       - -c
-      - "uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-4}"
+      - "rm -rf /tmp/prometheus_multiproc/* && mkdir -p /tmp/prometheus_multiproc && exec uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-4}"
     ports:
-      - "${API_PORT:-8000}:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:
       - ./artifacts:/app/artifacts
     depends_on:
@@ -121,7 +122,7 @@ services:
       DRIFT_WINDOW_SIZE: ${DRIFT_WINDOW_SIZE:-5000}
     command: ["python", "-m", "src.drift.worker"]
     ports:
-      - "${DRIFT_WORKER_PORT:-8001}:8001"
+      - "127.0.0.1:${DRIFT_WORKER_PORT:-8001}:8001"
     volumes:
       - ./artifacts:/app/artifacts:ro
     depends_on:
@@ -149,9 +150,8 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
-      - --web.enable-lifecycle
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
@@ -175,7 +175,7 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_PATHS_PROVISIONING: /etc/grafana/provisioning
     ports:
-      - "${GRAFANA_PORT:-3000}:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     volumes:
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro

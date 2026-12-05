@@ -81,12 +81,10 @@ def chronological_split(
     if train_df.empty or val_df.empty or test_df.empty:
         raise ValueError("Chronological split produced an empty partition.")
 
-    assert float(train_df["event_timestamp"].max()) < float(val_df["event_timestamp"].min()), (
-        "Chronological leakage detected between Train and Validation splits."
-    )
-    assert float(val_df["event_timestamp"].max()) < float(test_df["event_timestamp"].min()), (
-        "Chronological leakage detected between Validation and Test splits."
-    )
+    if float(train_df["event_timestamp"].max()) >= float(val_df["event_timestamp"].min()):
+        raise RuntimeError("Chronological leakage detected between Train and Validation splits.")
+    if float(val_df["event_timestamp"].max()) >= float(test_df["event_timestamp"].min()):
+        raise RuntimeError("Chronological leakage detected between Validation and Test splits.")
     return train_df, val_df, test_df
 
 

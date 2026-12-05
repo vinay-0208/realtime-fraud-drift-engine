@@ -106,7 +106,14 @@ class PostgresAuditLogger:
                 max_size=self._max_size,
                 open=False,
                 timeout=2.0,
-                kwargs={"connect_timeout": self._connect_timeout},
+                kwargs={
+                    "connect_timeout": self._connect_timeout,
+                    "options": "-c statement_timeout=1500",
+                    "keepalives": 1,
+                    "keepalives_idle": 2,
+                    "keepalives_interval": 1,
+                    "keepalives_count": 2,
+                },
             )
             self._pool.open(wait=False)
         except Exception:

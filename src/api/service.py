@@ -10,6 +10,7 @@ from typing import Any
 
 import joblib
 import orjson
+import redis
 
 from src.api.explainer import TreeShapReasonExtractor
 from src.api.metrics import (
@@ -190,8 +191,25 @@ class FraudScoringService:
         t_start = time.perf_counter()
 
         # 1. 60-second idempotency cache check (avoids double-counting velocity on gateway retries)
+        vel_res: OnlineVelocityResult | None = None
         if not self.circuit_breaker.is_open():
-            cached_bytes = self.feature_store.get_idempotent_response(req.transaction_id)
+            try:
+                cached_bytes = self.feature_store.get_idempotent_response(
+                    req.transaction_id, raise_on_error=True
+                )
+            except redis.RedisError as exc:
+                self.circuit_breaker.record_failure()
+                reason = "timeout" if isinstance(exc, redis.TimeoutError) else "redis_error"
+                REDIS_FALLBACK_TOTAL.labels(reason=reason).inc()
+                logger.warning("Redis idempotency check failed (%s): %s", reason, exc)
+                vel_res = OnlineVelocityResult(
+                    features=cold_start_velocity_features(self.feature_store.spec),
+                    redis_fallback=True,
+                    fallback_reason=reason,
+                    redis_latency_ms=0.0,
+                )
+                cached_bytes = None
+
             if cached_bytes is not None:
                 cached = orjson.loads(cached_bytes)
                 elapsed_sec = time.perf_counter() - t_start
@@ -236,7 +254,8 @@ class FraudScoringService:
                 return response, audit_record
 
         # 2. Online Redis ZSET velocity hydration (+ graceful cold-start fallback)
-        vel_res = self._hydrate_velocity(req)
+        if vel_res is None:
+            vel_res = self._hydrate_velocity(req)
 
         # 3. Single-row preprocessing + IsolationForest anomaly meta-feature
         x_row, anomaly_score = self.preprocessor.transform_single(

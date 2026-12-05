@@ -110,3 +110,22 @@
 | Static lint (`ruff`) | `docker run --rm -v "${PWD}:/app" -w /app fraud-engine:py311 ruff check src tests scripts` | `All checks passed!` | PASS |
 | Compose validation | `docker compose --env-file .env.example config --quiet` | Exit 0 (`docker-compose.yml valid`) | PASS |
 | Live stack health | `docker compose --env-file .env ps` | All 6 containers Up / healthy | PASS |
+
+### Audit Hardening Pass — Actions Taken & Verification Results
+- **Multiprocess Metrics & Container Hardening**:
+  - Configured `PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc` in `Dockerfile` startup command and `docker-compose.yml` `api` service, wiping stale `.db` files on startup; updated `render_prometheus_metrics()` in `src/api/metrics.py` to aggregate via `CollectorRegistry()` + `multiprocess.MultiProcessCollector(registry)` when `PROMETHEUS_MULTIPROC_DIR` is set (falling back to `generate_latest()` in standalone `pytest`).
+  - Added non-root `appuser` (UID/GID `10001`) in `Dockerfile`, bound all host ports in `docker-compose.yml` to `127.0.0.1`, and removed `--web.enable-lifecycle` from Prometheus.
+- **Event-Loop Isolation, Timeouts & Pool Guardrails**:
+  - Switched `POST /score` in `src/api/main.py` to synchronous `def` (threadpool execution), added `RequestValidationError` handler incrementing `fraud_score_requests_total{status="422"}`, and logged unexpected non-timeout exceptions in `_bounded_ping`.
+  - Recorded `get_idempotent_response` `RedisError` exceptions against `self.circuit_breaker` in `src/api/service.py` to skip redundant `pipeline()` waits on paused Redis.
+  - Separated scoring (`settings.redis_socket_timeout_sec` / `settings.redis_connect_timeout_sec`) vs. `/health` ping (`1.0s` timeouts) pools in `src/features/online.py`, and clamped `ZREMRANGEBYSCORE` prune cutoffs to `min(event_timestamp, time.time())`.
+  - Added `options="-c statement_timeout=1500"` and TCP keepalives to `PostgresAuditLogger` (`src/api/audit.py`) and `PostgresDriftRepository` (`src/drift/worker.py`).
+  - Updated `Makefile` `test-load` and `inject-drift` targets with `--add-host=host.docker.internal:host-gateway` and `--url http://host.docker.internal:8000/score`.
+- **Defensive Edge Cases**:
+  - Filtered finite values per column in `src/drift/evaluator.py` (logging Evidently fallback warnings), replaced `assert` chronological checks with `RuntimeError` in `src/models/train.py`, and corrected `load_ulb_creditcard` docstring in `src/data/loader.py`.
+
+| Hardening Check | Command | Actual | Status |
+|---|---|---|---|
+| Static lint (`ruff`) | `docker run --rm -v "${PWD}:/app" -w /app fraud-engine:py311 ruff check --no-cache src tests scripts` | `All checks passed!` | PASS |
+| Full pytest suite | `.\scripts\test.ps1` | `24 passed in 57.51s` | PASS |
+| Live Compose smoke check | `up.ps1 -NoBuild` -> `id`, `/health`, 20x `/score`, 2x `/metrics`, `down.ps1` | `uid=10001(appuser)`, `status=healthy`, `fraud_score_requests_total{status="200"} 20.0` on both scrapes across 4 workers, clean teardown | PASS |

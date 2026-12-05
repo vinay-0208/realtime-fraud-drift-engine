@@ -15,7 +15,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response, status
-from fastapi.responses import ORJSONResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, ORJSONResponse
 
 from src.api.audit import AuditLogger, PostgresAuditLogger
 from src.api.metrics import SCORE_REQUESTS_TOTAL, render_prometheus_metrics
@@ -36,7 +38,10 @@ async def _bounded_ping(
     """Execute a synchronous dependency ping off the event loop with a hard timeout."""
     try:
         return bool(await asyncio.wait_for(asyncio.to_thread(ping_fn), timeout=timeout))
+    except TimeoutError:
+        return False
     except Exception:
+        logger.warning("Dependency health ping failed unexpectedly.", exc_info=True)
         return False
 
 
@@ -87,8 +92,20 @@ def create_app(
         lifespan=lifespan,
     )
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        if request.url.path == "/score":
+            SCORE_REQUESTS_TOTAL.labels(status="422").inc()
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={"detail": jsonable_encoder(exc.errors())},
+        )
+
     @app.post("/score", response_model=ScoreResponse, status_code=status.HTTP_200_OK)
-    async def score_transaction(
+    def score_transaction(
         payload: ScoreRequest,
         request: Request,
         background_tasks: BackgroundTasks,

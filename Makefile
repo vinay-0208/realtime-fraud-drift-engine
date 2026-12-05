@@ -50,10 +50,10 @@ test-parity:
 	$(DOCKER_RUN) pytest tests/test_feature_parity.py -v
 
 test-load:
-	$(DOCKER_RUN) python scripts/load_test.py
+	docker run --rm --add-host=host.docker.internal:host-gateway -v "$(CURDIR):/app" -w /app -e PYTHONPATH=/app $(IMAGE) python scripts/load_test.py --url http://host.docker.internal:8000/score
 
 inject-drift:
-	$(DOCKER_RUN) python scripts/simulate_drift.py
+	docker run --rm --add-host=host.docker.internal:host-gateway -v "$(CURDIR):/app" -w /app -e PYTHONPATH=/app $(IMAGE) python scripts/simulate_drift.py --url http://host.docker.internal:8000/score
 
 lint:
 	$(DOCKER_RUN) ruff check src tests scripts

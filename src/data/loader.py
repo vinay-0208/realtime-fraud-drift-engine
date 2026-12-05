@@ -22,8 +22,8 @@ def load_ulb_creditcard(
 ) -> pd.DataFrame:
     """Normalize Kaggle/ULB Credit Card Fraud CSV (`Time`, `Amount`, `Class`, `V1`..`V28`).
 
-    ULB has no native card/account ID; we assign deterministic synthetic partition keys
-    conditioned on coarse latent buckets so point-in-time velocity windows remain realistic.
+    ULB has no native card/account ID; we assign deterministic uniform synthetic
+    partition keys so point-in-time velocity windows remain reproducible.
     """
     path = Path(csv_path)
     if not path.exists():

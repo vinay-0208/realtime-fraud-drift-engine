@@ -145,7 +145,15 @@ class PostgresDriftRepository:
         self,
         limit: int = 5_000,
     ) -> tuple[pd.DataFrame, datetime | None, datetime | None]:
-        with psycopg.connect(self._dsn, connect_timeout=5) as conn, conn.cursor() as cur:
+        with psycopg.connect(
+            self._dsn,
+            connect_timeout=5,
+            options="-c statement_timeout=1500",
+            keepalives=1,
+            keepalives_idle=2,
+            keepalives_interval=1,
+            keepalives_count=2,
+        ) as conn, conn.cursor() as cur:
             cur.execute(FETCH_PRODUCTION_WINDOW_SQL, (int(limit),))
             rows = cur.fetchall()
             columns = [desc.name for desc in cur.description] if cur.description else []
@@ -165,7 +173,15 @@ class PostgresDriftRepository:
         window_end: datetime | None,
     ) -> int:
         rows_written = 0
-        with psycopg.connect(self._dsn, connect_timeout=5) as conn, conn.cursor() as cur:
+        with psycopg.connect(
+            self._dsn,
+            connect_timeout=5,
+            options="-c statement_timeout=1500",
+            keepalives=1,
+            keepalives_idle=2,
+            keepalives_interval=1,
+            keepalives_count=2,
+        ) as conn, conn.cursor() as cur:
             for feat in report.features:
                 params = {
                     "run_id": report.run_id,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -12,6 +13,8 @@ import pandas as pd
 from evidently.metric_preset import DataDriftPreset
 from evidently.report import Report
 from scipy.stats import ks_2samp
+
+logger = logging.getLogger(__name__)
 
 DriftSeverity = Literal["OK", "WARNING", "CRITICAL"]
 
@@ -158,10 +161,16 @@ def evaluate_drift(
     if current_df.empty or reference_df.empty:
         raise ValueError("Reference and current DataFrames must both be non-empty.")
 
-    ref_clean = reference_df[common_features].apply(pd.to_numeric, errors="coerce").dropna()
-    cur_clean = current_df[common_features].apply(pd.to_numeric, errors="coerce").dropna()
-    if ref_clean.empty or cur_clean.empty:
-        raise ValueError("Reference or current DataFrame has zero finite rows after coercion.")
+    ref_numeric = reference_df[common_features].apply(pd.to_numeric, errors="coerce")
+    cur_numeric = current_df[common_features].apply(pd.to_numeric, errors="coerce")
+
+    valid_features = [
+        col
+        for col in common_features
+        if ref_numeric[col].notna().any() and cur_numeric[col].notna().any()
+    ]
+    if not valid_features:
+        raise ValueError("Reference or current DataFrame has zero finite values across monitored features.")
 
     # Run Evidently AI DataDriftPreset with PSI statistical test at critical threshold
     evidently_by_col: dict[str, dict[str, Any]] = {}
@@ -177,7 +186,7 @@ def evaluate_drift(
                 )
             ]
         )
-        ev_report.run(reference_data=ref_clean, current_data=cur_clean)
+        ev_report.run(reference_data=ref_numeric[valid_features], current_data=cur_numeric[valid_features])
         ev_dict = ev_report.as_dict()
         for metric_entry in ev_dict.get("metrics", []):
             result = metric_entry.get("result", {})
@@ -188,15 +197,20 @@ def evaluate_drift(
                 evidently_by_col = dict(result["drift_by_columns"])
     except Exception:
         # Keep deterministic PSI/KS calculations resilient if Evidently encounters degenerate input
+        logger.warning("Evidently DataDriftPreset failed; falling back to quantile PSI/KS.", exc_info=True)
         evidently_by_col = {}
 
     feature_results: list[FeatureDriftResult] = []
     critical_features: list[str] = []
     warning_features: list[str] = []
 
-    for col in common_features:
-        ref_vals = ref_clean[col].to_numpy(dtype=np.float64)
-        cur_vals = cur_clean[col].to_numpy(dtype=np.float64)
+    for col in valid_features:
+        ref_raw = ref_numeric[col].to_numpy(dtype=np.float64)
+        cur_raw = cur_numeric[col].to_numpy(dtype=np.float64)
+        ref_vals = ref_raw[np.isfinite(ref_raw)]
+        cur_vals = cur_raw[np.isfinite(cur_raw)]
+        if len(ref_vals) == 0 or len(cur_vals) == 0:
+            continue
 
         psi_val = compute_quantile_psi(ref_vals, cur_vals, n_bins=n_bins)
         ks_res = ks_2samp(ref_vals, cur_vals)
@@ -244,8 +258,8 @@ def evaluate_drift(
         run_id=str(uuid4()),
         evaluated_at_utc=datetime.now(UTC).isoformat(),
         model_version=model_version,
-        sample_size=int(len(cur_clean)),
-        reference_size=int(len(ref_clean)),
+        sample_size=int(len(cur_numeric)),
+        reference_size=int(len(ref_numeric)),
         dataset_drift_detected=dataset_drift,
         drifted_feature_share=round(drifted_share, 6),
         critical_alert_features=critical_features,

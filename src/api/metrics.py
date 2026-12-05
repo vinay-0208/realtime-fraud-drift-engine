@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+import os
+
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    generate_latest,
+    multiprocess,
+)
 
 # Tuned buckets around the <12.5ms avg and <50ms p99 inference latency SLA
 LATENCY_BUCKETS: tuple[float, ...] = (
@@ -47,5 +56,15 @@ REDIS_FALLBACK_TOTAL = Counter(
 
 
 def render_prometheus_metrics() -> tuple[bytes, str]:
-    """Return latest Prometheus text exposition payload and media type."""
+    """Return latest Prometheus text exposition payload and media type.
+
+    Aggregates metrics across all Uvicorn worker processes when
+    `PROMETHEUS_MULTIPROC_DIR` is configured, falling back to the default
+    single-process registry for standalone test runs.
+    """
+    multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+    if multiproc_dir:
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+        return generate_latest(registry), CONTENT_TYPE_LATEST
     return generate_latest(), CONTENT_TYPE_LATEST

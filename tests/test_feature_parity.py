@@ -455,3 +455,23 @@ def test_synthetic_generator_and_benchmark_loaders(tmp_path: Path) -> None:
     assert len(ieee_df) == 2
     assert ieee_df["event_timestamp"].is_monotonic_increasing
     assert ieee_df.loc[1, "entity_id"] == "card_4419_addr_90210_gmail.com"
+
+
+def test_future_clock_skew_does_not_wipe_30d_history() -> None:
+    """A far-future timestamp must not prune valid recent 30d history from Redis."""
+    import time
+
+    store = RedisFeatureStore(client=fakeredis.FakeRedis(), spec=FeatureSpec(prior_amount=50.0))
+    now = time.time()
+    store.fetch_and_update_velocity("hist_1", "ent_skew", now - 120.0, 80.0, "m_skew", "d_skew")
+
+    # Malformed payload 60 days in the future
+    _ = store.fetch_and_update_velocity(
+        "future_skew", "ent_skew", now + (60.0 * 86_400.0), 150.0, "m_skew", "d_skew"
+    )
+
+    # Subsequent normal event at `now` must still observe hist_1 in its 30d & 1h windows
+    normal_res = store.fetch_and_update_velocity("normal_2", "ent_skew", now, 90.0, "m_skew", "d_skew")
+    assert normal_res.features["tx_count_30d"] >= 1.0
+    assert normal_res.features["tx_count_1h"] >= 1.0
+    assert normal_res.features["is_cold_start"] == 0.0

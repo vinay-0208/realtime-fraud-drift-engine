@@ -23,8 +23,13 @@ COPY pyproject.toml ./
 COPY src ./src
 COPY scripts ./scripts
 
-RUN mkdir -p /app/artifacts
+RUN groupadd --gid 10001 appuser \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/sh appuser \
+    && mkdir -p /app/artifacts /tmp/prometheus_multiproc \
+    && chown -R appuser:appuser /app /tmp/prometheus_multiproc
+
+USER appuser
 
 EXPOSE 8000 8001
 
-CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+CMD ["sh", "-c", "rm -rf /tmp/prometheus_multiproc/* && mkdir -p /tmp/prometheus_multiproc && PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc exec uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --workers 4"]
