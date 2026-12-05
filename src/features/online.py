@@ -70,15 +70,15 @@ class RedisFeatureStore:
         settings: Settings,
         spec: FeatureSpec | None = None,
     ) -> RedisFeatureStore:
-        """Create a pooled Redis client configured with the strict 8ms socket timeout."""
+        """Create a pooled Redis client with strict 1s socket/connect timeouts and no retry-on-timeout."""
         pool = redis.ConnectionPool(
             host=settings.redis_host,
             port=settings.redis_port,
             db=settings.redis_db,
             password=settings.redis_password or None,
             max_connections=settings.redis_max_connections,
-            socket_timeout=settings.redis_socket_timeout_sec,
-            socket_connect_timeout=settings.redis_connect_timeout_sec,
+            socket_connect_timeout=1.0,
+            socket_timeout=1.0,
             retry_on_timeout=False,
         )
         client = redis.Redis(connection_pool=pool)
@@ -98,7 +98,7 @@ class RedisFeatureStore:
         """Return True if Redis responds to PING within configured timeout."""
         try:
             return bool(self._client.ping())
-        except redis.RedisError:
+        except (redis.RedisError, TimeoutError, OSError):
             return False
 
     def close(self) -> None:

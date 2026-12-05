@@ -8,8 +8,9 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -24,6 +25,19 @@ from src.config import Settings, get_settings
 from src.features.online import RedisFeatureStore
 
 logger = logging.getLogger(__name__)
+
+HEALTH_PING_TIMEOUT_SEC: float = 1.0
+
+
+async def _bounded_ping(
+    ping_fn: Callable[[], bool],
+    timeout: float = HEALTH_PING_TIMEOUT_SEC,
+) -> bool:
+    """Execute a synchronous dependency ping off the event loop with a hard timeout."""
+    try:
+        return bool(await asyncio.wait_for(asyncio.to_thread(ping_fn), timeout=timeout))
+    except Exception:
+        return False
 
 
 def create_app(
@@ -109,8 +123,17 @@ def create_app(
         audit_sink: AuditLogger | None = getattr(request.app.state, "audit_logger", None)
 
         model_loaded = svc is not None
-        redis_ok = bool(svc.feature_store.ping()) if svc is not None else False
-        postgres_ok = bool(audit_sink.ping()) if audit_sink is not None else False
+        redis_check = (
+            _bounded_ping(svc.feature_store.ping, timeout=HEALTH_PING_TIMEOUT_SEC)
+            if svc is not None
+            else asyncio.sleep(0, result=False)
+        )
+        postgres_check = (
+            _bounded_ping(audit_sink.ping, timeout=HEALTH_PING_TIMEOUT_SEC)
+            if audit_sink is not None
+            else asyncio.sleep(0, result=False)
+        )
+        redis_ok, postgres_ok = await asyncio.gather(redis_check, postgres_check)
 
         if not model_loaded:
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE

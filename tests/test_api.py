@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -89,6 +90,38 @@ def test_health_endpoint_states(trained_artifacts_dir: Path, tmp_path: Path) -> 
             },
         )
         assert score_resp.status_code == 503
+
+
+def test_health_returns_fast_degraded_when_redis_paused(trained_artifacts_dir: Path) -> None:
+    """Verify Redis client uses 1s strict timeouts and /health returns degraded 200 quickly under SIGSTOP hang."""
+    # 1. Verify RedisFeatureStore.from_settings enforces strict 1s connect/socket timeouts & no retry
+    settings = Settings(artifacts_dir=trained_artifacts_dir)
+    pooled_store = RedisFeatureStore.from_settings(settings)
+    try:
+        conn_kwargs = pooled_store.client.connection_pool.connection_kwargs
+        assert conn_kwargs["socket_connect_timeout"] == 1.0
+        assert conn_kwargs["socket_timeout"] == 1.0
+        assert conn_kwargs["retry_on_timeout"] is False
+    finally:
+        pooled_store.close()
+
+    # 2. Simulate a SIGSTOP-paused Redis whose ping() blocks for 5 seconds
+    stalled_redis = MagicMock()
+    stalled_redis.ping.side_effect = lambda: (time.sleep(5.0), True)[1]
+
+    client, _, _ = _make_client(trained_artifacts_dir, redis_client=stalled_redis, postgres_healthy=True)
+    with client:
+        t0 = time.perf_counter()
+        resp = client.get("/health")
+        elapsed_sec = time.perf_counter() - t0
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "degraded"
+        assert body["model_loaded"] is True
+        assert body["redis_ok"] is False
+        assert body["postgres_ok"] is True
+        assert elapsed_sec < 2.0, f"/health hung under paused Redis: {elapsed_sec:.2f}s"
 
 
 def test_score_contract_treeshap_reasons_and_async_audit(trained_artifacts_dir: Path) -> None:
