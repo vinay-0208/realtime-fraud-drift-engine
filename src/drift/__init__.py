@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         DRIFT_SAMPLE_SIZE_GAUGE,
         DriftRepository,
         PostgresDriftRepository,
+        init_drift_metrics,
         publish_drift_metrics,
         run_drift_check_once,
     )
@@ -36,6 +37,7 @@ _WORKER_EXPORTS = frozenset(
         "DRIFT_SAMPLE_SIZE_GAUGE",
         "DriftRepository",
         "PostgresDriftRepository",
+        "init_drift_metrics",
         "publish_drift_metrics",
         "run_drift_check_once",
     }
@@ -56,6 +58,7 @@ __all__ = [
     "classify_psi_severity",
     "compute_quantile_psi",
     "evaluate_drift",
+    "init_drift_metrics",
     "publish_drift_metrics",
     "run_drift_check_once",
 ]

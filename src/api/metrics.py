@@ -54,6 +54,35 @@ REDIS_FALLBACK_TOTAL = Counter(
     labelnames=("reason",),
 )
 
+AUDIT_WRITE_FAILURES_TOTAL = Counter(
+    "fraud_audit_write_failures_total",
+    "Total failed or dropped PostgreSQL audit writes, labeled by failure reason.",
+    labelnames=("reason",),
+)
+
+_SCORE_STATUS_LABELS: tuple[str, ...] = ("200", "422", "500", "503")
+_DECISION_LABELS: tuple[str, ...] = ("APPROVE", "CHALLENGE_2FA", "BLOCK")
+_REDIS_FALLBACK_REASONS: tuple[str, ...] = (
+    "timeout",
+    "connection_error",
+    "redis_error",
+    "circuit_open",
+    "corrupt_member",
+)
+_AUDIT_FAILURE_REASONS: tuple[str, ...] = ("db_error", "queue_full")
+
+
+def init_metrics() -> None:
+    """Pre-initialize canonical labeled Counter series so zero-rate alerts and panels never see empty vectors."""
+    for code in _SCORE_STATUS_LABELS:
+        SCORE_REQUESTS_TOTAL.labels(status=code)
+    for decision in _DECISION_LABELS:
+        DECISION_OUTCOMES_TOTAL.labels(decision=decision)
+    for reason in _REDIS_FALLBACK_REASONS:
+        REDIS_FALLBACK_TOTAL.labels(reason=reason)
+    for reason in _AUDIT_FAILURE_REASONS:
+        AUDIT_WRITE_FAILURES_TOTAL.labels(reason=reason)
+
 
 def render_prometheus_metrics() -> tuple[bytes, str]:
     """Return latest Prometheus text exposition payload and media type.

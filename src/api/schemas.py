@@ -11,6 +11,11 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 DecisionType = Literal["APPROVE", "CHALLENGE_2FA", "BLOCK"]
 DirectionType = Literal["increases_risk", "decreases_risk"]
 
+MIN_VALID_TIMESTAMP_SEC: float = 946_684_800.0  # 2000-01-01T00:00:00Z
+MAX_FUTURE_CLOCK_SKEW_SEC: float = 300.0
+MAX_FEATURES_KEYS: int = 64
+MAX_FEATURE_KEY_LEN: int = 64
+
 
 class ScoreRequest(BaseModel):
     """Inbound real-time payment transaction payload for `POST /score`."""
@@ -21,7 +26,7 @@ class ScoreRequest(BaseModel):
     entity_id: str = Field(..., min_length=1, max_length=128)
     timestamp: float = Field(
         default_factory=time.time,
-        gt=0.0,
+        ge=MIN_VALID_TIMESTAMP_SEC,
         validation_alias=AliasChoices("timestamp", "event_timestamp"),
         description="Unix epoch timestamp in seconds.",
     )
@@ -43,10 +48,23 @@ class ScoreRequest(BaseModel):
             raise ValueError("Value must be a finite number.")
         return float(v)
 
+    @field_validator("timestamp")
+    @classmethod
+    def _validate_timestamp_not_far_future(cls, v: float) -> float:
+        if v > time.time() + MAX_FUTURE_CLOCK_SKEW_SEC:
+            raise ValueError("Timestamp exceeds allowed future clock skew (+300s).")
+        return float(v)
+
     @field_validator("features")
     @classmethod
     def _validate_finite_features(cls, feats: dict[str, float]) -> dict[str, float]:
+        if len(feats) > MAX_FEATURES_KEYS:
+            raise ValueError(f"Features map exceeds maximum allowed keys ({MAX_FEATURES_KEYS}).")
         for key, val in feats.items():
+            if len(key) > MAX_FEATURE_KEY_LEN:
+                raise ValueError(
+                    f"Feature key '{key[:16]}...' exceeds max length ({MAX_FEATURE_KEY_LEN})."
+                )
             if not math.isfinite(val):
                 raise ValueError(f"Feature '{key}' must be finite.")
         return feats

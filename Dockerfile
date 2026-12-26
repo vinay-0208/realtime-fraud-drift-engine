@@ -3,6 +3,7 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    RUFF_CACHE_DIR=/tmp/ruff_cache \
     UV_HTTP_TIMEOUT=300 \
     UV_CONCURRENT_DOWNLOADS=8
 
@@ -11,7 +12,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir --default-timeout=120 --retries 5 uv
+RUN pip install --no-cache-dir --default-timeout=120 --retries 5 "uv>=0.13,<0.14"
 
 WORKDIR /app
 

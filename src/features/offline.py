@@ -105,6 +105,10 @@ def compute_offline_velocity_features(
     work["_orig_pos"] = np.arange(len(work), dtype=np.int64)
     work["event_timestamp"] = work["event_timestamp"].astype("float64")
     work["amount"] = work["amount"].astype("float64")
+    if not np.isfinite(work["event_timestamp"].to_numpy()).all():
+        raise ValueError("Offline velocity computation requires finite event_timestamp values.")
+    if not np.isfinite(work["amount"].to_numpy()).all():
+        raise ValueError("Offline velocity computation requires finite amount values.")
 
     work = work.sort_values(
         by=["event_timestamp", "_orig_pos"],

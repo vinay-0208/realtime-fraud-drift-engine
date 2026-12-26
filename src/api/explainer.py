@@ -14,16 +14,23 @@ def _format_compliance_description(
     feature: str,
     value: float,
     direction: DirectionType,
+    shap_impact: float | None = None,
 ) -> str:
     """Map technical feature + value + SHAP direction to a clear regulatory explanation."""
+    if shap_impact is not None and shap_impact == 0.0:
+        return f"Feature '{feature}' (value={value:.3f}) has neutral impact on predicted fraud risk"
+
     elevated = direction == "increases_risk"
 
     if feature == "ratio_to_30d_user_avg":
-        return (
-            f"Transaction amount is {value:.2f}x above 30-day entity average"
-            if elevated
-            else f"Transaction amount ({value:.2f}x 30-day average) aligns with normal spend"
-        )
+        if elevated:
+            if value > 1.0:
+                return f"Transaction amount is {value:.2f}x above 30-day entity average"
+            return (
+                f"Transaction amount ({value:.2f}x of 30-day entity average) "
+                "contributes to elevated risk"
+            )
+        return f"Transaction amount ({value:.2f}x 30-day average) aligns with normal spend"
     if feature == "tx_count_10m":
         return (
             f"{int(round(value))} prior transactions attempted within 10-minute window"
@@ -49,18 +56,32 @@ def _format_compliance_description(
             else f"Multivariate behavior profile consistent with baseline (z={value:.2f})"
         )
     if feature == "is_high_risk_merchant":
+        if value >= 0.5:
+            return (
+                "Merchant category carries elevated fraud chargeback risk"
+                if elevated
+                else "High-risk merchant category offset by lower-risk transaction context"
+            )
         return (
-            "Merchant category carries elevated fraud chargeback risk"
-            if value >= 0.5
-            else "Standard low-risk merchant category"
+            "Merchant category interaction slightly increases risk in this context"
+            if elevated
+            else "Standard low-risk merchant category lowers fraud risk"
         )
     if feature == "merchant_tx_count_1h":
-        return f"Merchant processed {int(round(value))} transactions in the prior hour"
+        verb = "increases" if elevated else "decreases"
+        return (
+            f"Merchant processed {int(round(value))} transactions in the prior hour "
+            f"({verb} risk)"
+        )
     if feature == "device_tx_count_1h":
-        return f"Device initiated {int(round(value))} transactions in the prior hour"
+        verb = "increases" if elevated else "decreases"
+        return (
+            f"Device initiated {int(round(value))} transactions in the prior hour "
+            f"({verb} risk)"
+        )
     if feature == "time_since_last_tx_sec":
         return (
-            f"Short interval ({value:.1f}s) since previous transaction"
+            f"Time since prior transaction ({value:.1f}s) increases fraud risk"
             if elevated
             else f"Time since prior transaction ({value:.0f}s) matches typical cadence"
         )
@@ -71,10 +92,16 @@ def _format_compliance_description(
             else f"Transaction amount profile ({value:.2f}) lowers fraud risk"
         )
     if feature == "is_cold_start":
+        if value >= 0.5:
+            return (
+                "Entity has no prior 30-day history (cold-start profile increases risk)"
+                if elevated
+                else "Cold-start entity profile decreases predicted risk in this context"
+            )
         return (
-            "Entity has no prior 30-day history (cold-start profile)"
-            if value >= 0.5
-            else "Established entity with prior 30-day transaction history"
+            "Established entity history contributes to elevated risk in this context"
+            if elevated
+            else "Established entity with prior 30-day history lowers fraud risk"
         )
 
     verb = "increases" if elevated else "decreases"
@@ -131,9 +158,10 @@ class TreeShapReasonExtractor:
         if prefer_positive:
             pos_idx = [i for i in range(n_feats) if shap_vec[i] > 0.0]
             pos_idx.sort(key=lambda i: -float(shap_vec[i]))
-            neg_idx = [i for i in range(n_feats) if shap_vec[i] <= 0.0]
+            neg_idx = [i for i in range(n_feats) if shap_vec[i] < 0.0]
             neg_idx.sort(key=lambda i: -abs(float(shap_vec[i])))
-            ranked = (pos_idx + neg_idx)[:k_clamped]
+            zero_idx = [i for i in range(n_feats) if shap_vec[i] == 0.0]
+            ranked = (pos_idx + neg_idx + zero_idx)[:k_clamped]
         else:
             ranked = sorted(range(n_feats), key=lambda i: -abs(float(shap_vec[i])))[:k_clamped]
 
@@ -142,14 +170,16 @@ class TreeShapReasonExtractor:
             feat_name = self.feature_names[idx]
             val = float(values[idx])
             impact = float(shap_vec[idx])
-            direction: DirectionType = "increases_risk" if impact >= 0.0 else "decreases_risk"
+            direction: DirectionType = "increases_risk" if impact > 0.0 else "decreases_risk"
             reasons.append(
                 ReasonCode(
                     feature=feat_name,
                     value=round(val, 4),
                     shap_impact=round(impact, 4),
                     direction=direction,
-                    description=_format_compliance_description(feat_name, val, direction),
+                    description=_format_compliance_description(
+                        feat_name, val, direction, shap_impact=impact
+                    ),
                 )
             )
         return reasons

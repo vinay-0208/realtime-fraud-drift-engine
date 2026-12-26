@@ -20,7 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, ORJSONResponse
 
 from src.api.audit import AuditLogger, PostgresAuditLogger
-from src.api.metrics import SCORE_REQUESTS_TOTAL, render_prometheus_metrics
+from src.api.metrics import SCORE_REQUESTS_TOTAL, init_metrics, render_prometheus_metrics
 from src.api.schemas import HealthResponse, ScoreRequest, ScoreResponse
 from src.api.service import FraudScoringService
 from src.config import Settings, get_settings
@@ -57,6 +57,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        init_metrics()
         active_audit: AuditLogger = audit_logger or PostgresAuditLogger.from_settings(
             active_settings
         )

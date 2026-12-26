@@ -2,7 +2,8 @@
 
 IMAGE ?= fraud-engine:py311
 COMPOSE ?= docker compose
-DOCKER_RUN = docker run --rm -v "$(CURDIR):/app" -w /app -e PYTHONPATH=/app $(IMAGE)
+DOCKER_USER ?= --user "$$(id -u):$$(id -g)"
+DOCKER_RUN = docker run --rm $(DOCKER_USER) -v "$(CURDIR):/app" -w /app -e PYTHONPATH=/app $(IMAGE)
 
 help:
 	@echo "Real-Time Fraud Detection & Drift Monitoring Engine"
@@ -26,7 +27,7 @@ build:
 	docker build -t $(IMAGE) .
 
 config:
-	$(COMPOSE) config --quiet && echo "docker-compose.yml is valid"
+	$(COMPOSE) --env-file $(if $(wildcard .env),.env,.env.example) config --quiet && echo "docker-compose.yml is valid"
 
 up: env
 	$(COMPOSE) up --build -d
@@ -50,10 +51,10 @@ test-parity:
 	$(DOCKER_RUN) pytest tests/test_feature_parity.py -v
 
 test-load:
-	docker run --rm --add-host=host.docker.internal:host-gateway -v "$(CURDIR):/app" -w /app -e PYTHONPATH=/app $(IMAGE) python scripts/load_test.py --url http://host.docker.internal:8000/score
+	docker run --rm $(DOCKER_USER) --add-host=host.docker.internal:host-gateway -v "$(CURDIR):/app" -w /app -e PYTHONPATH=/app $(IMAGE) python scripts/load_test.py --url http://host.docker.internal:8000/score
 
 inject-drift:
-	docker run --rm --add-host=host.docker.internal:host-gateway -v "$(CURDIR):/app" -w /app -e PYTHONPATH=/app $(IMAGE) python scripts/simulate_drift.py --url http://host.docker.internal:8000/score
+	docker run --rm $(DOCKER_USER) --add-host=host.docker.internal:host-gateway -v "$(CURDIR):/app" -w /app -e PYTHONPATH=/app $(IMAGE) python scripts/simulate_drift.py --url http://host.docker.internal:8000/score
 
 lint:
 	$(DOCKER_RUN) ruff check src tests scripts

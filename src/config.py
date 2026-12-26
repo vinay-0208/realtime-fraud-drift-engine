@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,7 +37,7 @@ class Settings(BaseSettings):
         default=8.0,
         description="Strict Redis socket timeout in milliseconds to protect <50ms p99 SLA.",
     )
-    redis_connect_timeout_ms: float = Field(default=50.0)
+    redis_connect_timeout_ms: float = Field(default=20.0)
     redis_max_connections: int = Field(default=128)
     redis_entity_ttl_sec: int = Field(default=2_678_400)  # 31 days
     redis_aux_ttl_sec: int = Field(default=7_200)  # 2 hours
@@ -53,7 +54,7 @@ class Settings(BaseSettings):
 
     # Model Artifacts & Financial Cost Matrix
     artifacts_dir: Path = Field(default=Path("artifacts"))
-    model_version: str = Field(default="lgbm-iforest-cal-v1.0.0")
+    model_version: str = Field(default="xgboost-iforest-sigmoid-v1.0.0")
     fraud_chargeback_loss: float = Field(default=250.0)
     customer_friction_cost: float = Field(default=15.0)
     max_fpr_target: float = Field(default=0.01)
@@ -76,9 +77,10 @@ class Settings(BaseSettings):
 
     @property
     def postgres_dsn(self) -> str:
-        password_part = f":{self.postgres_password}" if self.postgres_password else ""
+        encoded_user = quote_plus(self.postgres_user)
+        password_part = f":{quote_plus(self.postgres_password)}" if self.postgres_password else ""
         return (
-            f"postgresql://{self.postgres_user}{password_part}"
+            f"postgresql://{encoded_user}{password_part}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
         )
 

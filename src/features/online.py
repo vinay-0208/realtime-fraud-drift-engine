@@ -26,7 +26,7 @@ from src.features.spec import (
     FeatureSpec,
     cold_start_velocity_features,
     compute_velocity_from_history,
-    decode_entity_member_amount,
+    decode_entity_member,
     device_zset_key,
     encode_entity_member,
     entity_zset_key,
@@ -148,13 +148,21 @@ class RedisFeatureStore:
         transaction_id: str,
         payload_bytes: bytes | str,
         ttl_sec: int | None = None,
+        raise_on_error: bool = False,
     ) -> bool:
-        """Store serialized decision payload under `idem:{transaction_id}` with 60s TTL."""
+        """Store serialized decision payload under `idem:{transaction_id}` with 60s TTL (NX)."""
         ttl = self.idempotency_ttl_sec if ttl_sec is None else int(ttl_sec)
         try:
-            self._client.set(idempotency_cache_key(transaction_id), payload_bytes, ex=ttl)
+            self._client.set(
+                idempotency_cache_key(transaction_id),
+                payload_bytes,
+                ex=ttl,
+                nx=True,
+            )
             return True
         except redis.RedisError:
+            if raise_on_error:
+                raise
             return False
 
     def fetch_and_update_velocity(
@@ -191,28 +199,30 @@ class RedisFeatureStore:
         try:
             pipe = self._client.pipeline(transaction=True)
 
-            # 1. Entity 30d sorted set: prune strictly < t-30d, fetch [t-30d, t), then insert
+            # 1. Entity 30d sorted set: prune strictly < t-30d, fetch [t-30d, t), then insert NX
             if record_event:
                 pipe.zremrangebyscore(ekey, "-inf", excl_min_30d)
             pipe.zrangebyscore(ekey, min_30d, excl_t, withscores=True)
             if record_event:
-                pipe.zadd(ekey, {encode_entity_member(transaction_id, amt): t})
+                pipe.zadd(ekey, {encode_entity_member(transaction_id, amt): t}, nx=True)
                 pipe.expire(ekey, self.entity_ttl_sec)
 
-            # 2. Merchant 1h sorted set: prune < t-1h, count [t-1h, t), then insert
+            # 2. Merchant 1h sorted set: prune < t-1h, count [t-1h, t), check self-hit, then insert NX
             if record_event:
                 pipe.zremrangebyscore(mkey, "-inf", excl_min_1h)
             pipe.zcount(mkey, min_1h, excl_t)
+            pipe.zscore(mkey, transaction_id)
             if record_event:
-                pipe.zadd(mkey, {transaction_id: t})
+                pipe.zadd(mkey, {transaction_id: t}, nx=True)
                 pipe.expire(mkey, self.aux_ttl_sec)
 
-            # 3. Device 1h sorted set: prune < t-1h, count [t-1h, t), then insert
+            # 3. Device 1h sorted set: prune < t-1h, count [t-1h, t), check self-hit, then insert NX
             if record_event:
                 pipe.zremrangebyscore(dkey, "-inf", excl_min_1h)
             pipe.zcount(dkey, min_1h, excl_t)
+            pipe.zscore(dkey, transaction_id)
             if record_event:
-                pipe.zadd(dkey, {transaction_id: t})
+                pipe.zadd(dkey, {transaction_id: t}, nx=True)
                 pipe.expire(dkey, self.aux_ttl_sec)
 
             results: list[Any] = pipe.execute()
@@ -221,16 +231,28 @@ class RedisFeatureStore:
             if record_event:
                 raw_entity_events = results[1]
                 merchant_count_1h = int(results[5])
-                device_count_1h = int(results[9])
+                merchant_self_score = results[6]
+                device_count_1h = int(results[10])
+                device_self_score = results[11]
             else:
                 raw_entity_events = results[0]
                 merchant_count_1h = int(results[1])
-                device_count_1h = int(results[2])
+                merchant_self_score = results[2]
+                device_count_1h = int(results[3])
+                device_self_score = results[4]
 
-            prior_events = [
-                (float(score), decode_entity_member_amount(member))
-                for member, score in raw_entity_events
-            ]
+            if merchant_self_score is not None and min_1h <= float(merchant_self_score) < t:
+                merchant_count_1h = max(0, merchant_count_1h - 1)
+            if device_self_score is not None and min_1h <= float(device_self_score) < t:
+                device_count_1h = max(0, device_count_1h - 1)
+
+            prior_events: list[tuple[float, float]] = []
+            for member, score in raw_entity_events:
+                member_tx_id, member_amt = decode_entity_member(member)
+                if member_tx_id == transaction_id:
+                    continue
+                prior_events.append((float(score), member_amt))
+
             features = compute_velocity_from_history(
                 event_timestamp=t,
                 amount=amt,
@@ -243,6 +265,16 @@ class RedisFeatureStore:
                 features=features,
                 redis_fallback=False,
                 fallback_reason=None,
+                redis_latency_ms=elapsed_ms,
+            )
+
+        except ValueError as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.warning("Corrupt Redis ZSET member for entity=%s (%.2fms): %s", entity_id, elapsed_ms, exc)
+            return OnlineVelocityResult(
+                features=cold_start_velocity_features(self.spec),
+                redis_fallback=True,
+                fallback_reason="corrupt_member",
                 redis_latency_ms=elapsed_ms,
             )
 

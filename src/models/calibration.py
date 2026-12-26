@@ -64,11 +64,30 @@ class CalibratedFraudModel:
         return np.clip(probs, 0.0, 1.0)
 
     def predict_single_proba(self, x_row: np.ndarray) -> tuple[float, float]:
-        """Fast single-row inference returning `(raw_prob, calibrated_prob)`."""
+        """Fast single-row inference returning `(raw_prob, calibrated_prob)` in one booster pass."""
         arr = np.asarray(x_row, dtype=np.float32)
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
         raw_p = float(np.clip(self.base_estimator.predict_proba(arr)[0, 1], 0.0, 1.0))
+
+        # Apply fitted 1D calibrator directly to raw_p to avoid running the base booster twice
+        calibrated_classifiers = getattr(self.calibrator, "calibrated_classifiers_", None)
+        if calibrated_classifiers:
+            try:
+                raw_vec = np.array([raw_p], dtype=np.float64)
+                cal_preds: list[float] = []
+                for cc in calibrated_classifiers:
+                    calibrators = getattr(cc, "calibrators", None)
+                    if not calibrators or len(calibrators) != 1:
+                        cal_preds = []
+                        break
+                    cal_preds.append(float(calibrators[0].predict(raw_vec)[0]))
+                if cal_preds:
+                    cal_p = float(np.clip(float(np.mean(cal_preds)), 0.0, 1.0))
+                    return raw_p, cal_p
+            except Exception:
+                pass
+
         cal_p = float(np.clip(self.calibrator.predict_proba(arr)[0, 1], 0.0, 1.0))
         return raw_p, cal_p
 

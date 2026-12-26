@@ -24,7 +24,7 @@
           "refId": "A"
         },
         {
-          "expr": "sum(rate(fraud_score_requests_total{status=~\"5..\"}[1m]))",
+          "expr": "sum(rate(fraud_score_requests_total{status=~\"5..\"}[1m])) or vector(0)",
           "legendFormat": "HTTP 5xx RPS",
           "refId": "B"
         }
@@ -152,7 +152,7 @@
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 8 },
       "targets": [
         {
-          "expr": "sum(fraud_drift_alert_active)",
+          "expr": "sum(fraud_drift_alert_active) or vector(0)",
           "legendFormat": "Critical Drifted Features",
           "refId": "A"
         }
@@ -179,7 +179,7 @@
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 12 },
       "targets": [
         {
-          "expr": "sum(increase(fraud_redis_fallback_total[15m]))",
+          "expr": "sum(increase(fraud_redis_fallback_total[15m])) or vector(0)",
           "legendFormat": "Fallbacks (15m)",
           "refId": "A"
         }

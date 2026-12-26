@@ -248,11 +248,14 @@ def evaluate_drift(
             )
         )
 
+    critical_share = len(critical_features) / max(len(feature_results), 1)
     if not evidently_by_col:
-        drifted_share = len(critical_features) / max(len(feature_results), 1)
+        drifted_share = critical_share
         dataset_drift = len(critical_features) > 0
-    elif len(critical_features) > 0:
-        dataset_drift = True
+    else:
+        drifted_share = max(drifted_share, critical_share)
+        if len(critical_features) > 0:
+            dataset_drift = True
 
     return DriftEvaluationReport(
         run_id=str(uuid4()),

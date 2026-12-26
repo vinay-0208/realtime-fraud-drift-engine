@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import queue
+import threading
+import time
 from typing import Any, Protocol
 
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from src.api.metrics import AUDIT_WRITE_FAILURES_TOTAL
 from src.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -72,7 +77,7 @@ class AuditLogger(Protocol):
 
 
 class PostgresAuditLogger:
-    """Pooled PostgreSQL 16 writer designed for FastAPI BackgroundTasks execution."""
+    """Non-blocking queued PostgreSQL 16 writer decoupled from FastAPI worker threads."""
 
     def __init__(
         self,
@@ -80,12 +85,19 @@ class PostgresAuditLogger:
         min_size: int = 2,
         max_size: int = 16,
         connect_timeout: int = 2,
+        queue_maxsize: int = 4096,
+        flush_timeout_sec: float = 2.0,
     ) -> None:
         self._dsn = dsn
         self._min_size = int(min_size)
         self._max_size = int(max_size)
         self._connect_timeout = int(connect_timeout)
+        self._flush_timeout_sec = float(flush_timeout_sec)
         self._pool: ConnectionPool | None = None
+        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=int(queue_maxsize))
+        self._stop_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+        self._closed: bool = False
 
     @classmethod
     def from_settings(cls, settings: Settings) -> PostgresAuditLogger:
@@ -96,9 +108,11 @@ class PostgresAuditLogger:
         )
 
     def open(self) -> None:
-        """Initialize connection pool without blocking application startup."""
+        """Initialize connection pool and start dedicated background writer thread."""
         if self._pool is not None:
             return
+        self._closed = False
+        self._stop_event.clear()
         try:
             self._pool = ConnectionPool(
                 conninfo=self._dsn,
@@ -119,9 +133,26 @@ class PostgresAuditLogger:
         except Exception:
             logger.warning("Failed to open PostgreSQL audit pool.", exc_info=True)
             self._pool = None
+            return
+
+        self._worker_thread = threading.Thread(
+            target=self._writer_loop,
+            name="fraud-audit-writer",
+            daemon=True,
+        )
+        self._worker_thread.start()
 
     def close(self) -> None:
-        """Close PostgreSQL connection pool gracefully during lifespan shutdown."""
+        """Flush queued records within bounded deadline and close connection pool cleanly."""
+        self._closed = True
+        self._stop_event.set()
+        with contextlib.suppress(queue.Full):
+            self._queue.put_nowait(None)
+
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=self._flush_timeout_sec)
+        self._worker_thread = None
+
         if self._pool is None:
             return
         try:
@@ -142,9 +173,10 @@ class PostgresAuditLogger:
         except Exception:
             return False
 
-    def write_audit_log(self, record: dict[str, Any]) -> None:
-        """Persist a single scoring audit record; never raises into FastAPI worker loop."""
+    def _write_record_sync(self, record: dict[str, Any]) -> None:
+        """Execute parameterized INSERT on the dedicated writer thread."""
         if self._pool is None:
+            AUDIT_WRITE_FAILURES_TOTAL.labels(reason="db_error").inc()
             return
         params = {
             **record,
@@ -157,10 +189,48 @@ class PostgresAuditLogger:
                 cur.execute(INSERT_AUDIT_SQL, params)
                 conn.commit()
         except Exception:
+            AUDIT_WRITE_FAILURES_TOTAL.labels(reason="db_error").inc()
             logger.warning(
                 "Async audit write failed for transaction_id=%s",
                 record.get("transaction_id"),
                 exc_info=True,
+            )
+
+    def _writer_loop(self) -> None:
+        """Drain queued audit records on a dedicated daemon thread."""
+        deadline: float | None = None
+        while True:
+            if self._stop_event.is_set():
+                if deadline is None:
+                    deadline = time.monotonic() + self._flush_timeout_sec
+                if time.monotonic() >= deadline:
+                    return
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    return
+            else:
+                try:
+                    item = self._queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+
+            if item is None:
+                return
+            self._write_record_sync(item)
+
+    def write_audit_log(self, record: dict[str, Any]) -> None:
+        """Enqueue a scoring audit record without blocking FastAPI worker threads."""
+        if self._closed or self._pool is None:
+            AUDIT_WRITE_FAILURES_TOTAL.labels(reason="db_error").inc()
+            return
+        try:
+            self._queue.put_nowait(dict(record))
+        except queue.Full:
+            AUDIT_WRITE_FAILURES_TOTAL.labels(reason="queue_full").inc()
+            logger.warning(
+                "Audit queue full; dropping audit record for transaction_id=%s",
+                record.get("transaction_id"),
             )
 
 
@@ -170,6 +240,7 @@ class InMemoryAuditLogger:
     def __init__(self, healthy: bool = True) -> None:
         self.healthy = healthy
         self.records: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
 
     def open(self) -> None:
         return None
@@ -181,4 +252,5 @@ class InMemoryAuditLogger:
         return self.healthy
 
     def write_audit_log(self, record: dict[str, Any]) -> None:
-        self.records.append(dict(record))
+        with self._lock:
+            self.records.append(dict(record))

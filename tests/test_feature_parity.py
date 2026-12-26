@@ -475,3 +475,59 @@ def test_future_clock_skew_does_not_wipe_30d_history() -> None:
     assert normal_res.features["tx_count_30d"] >= 1.0
     assert normal_res.features["tx_count_1h"] >= 1.0
     assert normal_res.features["is_cold_start"] == 0.0
+
+
+def test_duplicate_tx_id_retry_with_later_timestamp_does_not_self_inflate() -> None:
+    """Concurrent or post-TTL retries with t2 > t1 must not count themselves or mutate original score."""
+    t0 = DEFAULT_START_TIMESTAMP + 10_000.0
+    store = RedisFeatureStore(client=fakeredis.FakeRedis(), spec=FeatureSpec(prior_amount=50.0))
+
+    first = store.fetch_and_update_velocity("retry_tx", "ent_r", t0, 100.0, "m_r", "d_r")
+    assert first.features["is_cold_start"] == 1.0
+    assert first.features["tx_count_10m"] == 0.0
+    assert first.features["merchant_tx_count_1h"] == 0.0
+    assert first.features["device_tx_count_1h"] == 0.0
+
+    # Retry arrives 65s later (after 60s idem TTL) with t2 > t1
+    retry = store.fetch_and_update_velocity("retry_tx", "ent_r", t0 + 65.0, 100.0, "m_r", "d_r")
+    assert retry.features["is_cold_start"] == 1.0
+    assert retry.features["tx_count_10m"] == 0.0
+    assert retry.features["tx_count_30d"] == 0.0
+    assert retry.features["merchant_tx_count_1h"] == 0.0
+    assert retry.features["device_tx_count_1h"] == 0.0
+
+    # Subsequent distinct event sees original t0 (delta=120s, NOT 55s) and count=1
+    follow_up = store.fetch_and_update_velocity("next_tx", "ent_r", t0 + 120.0, 50.0, "m_r", "d_r")
+    assert follow_up.features["tx_count_10m"] == 1.0
+    assert follow_up.features["merchant_tx_count_1h"] == 1.0
+    assert follow_up.features["device_tx_count_1h"] == 1.0
+    assert follow_up.features["time_since_last_tx_sec"] == pytest.approx(120.0)
+
+
+def test_corrupt_zset_member_and_non_finite_offline_guardrails() -> None:
+    """Corrupt Redis members degrade gracefully; NaN/Inf inputs are rejected offline."""
+    fake_redis = fakeredis.FakeRedis()
+    t0 = DEFAULT_START_TIMESTAMP + 20_000.0
+    fake_redis.zadd("vel:ent_corrupt", {"malformed_member_without_colon": t0 - 10.0})
+
+    spec = FeatureSpec(prior_amount=60.0)
+    store = RedisFeatureStore(client=fake_redis, spec=spec)
+    res = store.fetch_and_update_velocity("tx_ok", "ent_corrupt", t0, 40.0, "m_c", "d_c")
+    assert res.redis_fallback is True
+    assert res.fallback_reason == "corrupt_member"
+    assert res.features == cold_start_velocity_features(spec)
+
+    bad_df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "nan_1",
+                "entity_id": "ent_nan",
+                "event_timestamp": t0,
+                "amount": float("nan"),
+                "merchant_id": "m1",
+                "device_id": "d1",
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="finite"):
+        compute_offline_velocity_features(bad_df, spec=spec)

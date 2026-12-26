@@ -47,6 +47,7 @@ include = ["src*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+cache_dir = "/tmp/pytest_cache"
 asyncio_mode = "auto"
 addopts = "-ra -q"
 

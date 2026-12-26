@@ -85,6 +85,7 @@ SELECT
     (velocity_features->>'device_tx_count_1h')::double precision AS device_tx_count_1h
 FROM scoring_audit_logs
 WHERE idempotent_replay = FALSE
+  AND redis_fallback = FALSE
 ORDER BY created_at DESC
 LIMIT %s
 """
@@ -148,7 +149,7 @@ class PostgresDriftRepository:
         with psycopg.connect(
             self._dsn,
             connect_timeout=5,
-            options="-c statement_timeout=1500",
+            options="-c statement_timeout=5000",
             keepalives=1,
             keepalives_idle=2,
             keepalives_interval=1,
@@ -172,55 +173,75 @@ class PostgresDriftRepository:
         window_start: datetime | None,
         window_end: datetime | None,
     ) -> int:
-        rows_written = 0
+        if not report.features:
+            return 0
+        params_list = [
+            {
+                "run_id": report.run_id,
+                "window_start": window_start,
+                "window_end": window_end,
+                "sample_size": report.sample_size,
+                "feature_name": feat.feature_name,
+                "psi_score": feat.psi_score,
+                "ks_statistic": feat.ks_statistic,
+                "ks_pvalue": feat.ks_pvalue,
+                "severity": feat.severity,
+                "alert_triggered": feat.alert_triggered,
+                "model_version": report.model_version,
+                "details": Jsonb(
+                    {
+                        "evidently_psi": feat.evidently_psi,
+                        "evidently_drifted": feat.evidently_drifted,
+                        "dataset_drift_detected": report.dataset_drift_detected,
+                        "drifted_feature_share": report.drifted_feature_share,
+                        "reference_size": report.reference_size,
+                    }
+                ),
+            }
+            for feat in report.features
+        ]
         with psycopg.connect(
             self._dsn,
             connect_timeout=5,
-            options="-c statement_timeout=1500",
+            options="-c statement_timeout=5000",
             keepalives=1,
             keepalives_idle=2,
             keepalives_interval=1,
             keepalives_count=2,
         ) as conn, conn.cursor() as cur:
-            for feat in report.features:
-                params = {
-                    "run_id": report.run_id,
-                    "window_start": window_start,
-                    "window_end": window_end,
-                    "sample_size": report.sample_size,
-                    "feature_name": feat.feature_name,
-                    "psi_score": feat.psi_score,
-                    "ks_statistic": feat.ks_statistic,
-                    "ks_pvalue": feat.ks_pvalue,
-                    "severity": feat.severity,
-                    "alert_triggered": feat.alert_triggered,
-                    "model_version": report.model_version,
-                    "details": Jsonb(
-                        {
-                            "evidently_psi": feat.evidently_psi,
-                            "evidently_drifted": feat.evidently_drifted,
-                            "dataset_drift_detected": report.dataset_drift_detected,
-                            "drifted_feature_share": report.drifted_feature_share,
-                            "reference_size": report.reference_size,
-                        }
-                    ),
-                }
-                cur.execute(INSERT_DRIFT_REPORT_SQL, params)
-                rows_written += 1
+            cur.executemany(INSERT_DRIFT_REPORT_SQL, params_list)
             conn.commit()
-        return rows_written
+        return len(params_list)
+
+
+def init_drift_metrics() -> None:
+    """Pre-initialize drift Prometheus gauges so Grafana/Prometheus never see empty series at startup."""
+    DRIFT_SAMPLE_SIZE_GAUGE.set(0.0)
+    DRIFT_LAST_RUN_TIMESTAMP_GAUGE.set(0.0)
+    for feature in DEFAULT_MONITORED_FEATURES:
+        DRIFT_PSI_GAUGE.labels(feature=feature).set(0.0)
+        DRIFT_KS_PVALUE_GAUGE.labels(feature=feature).set(1.0)
+        DRIFT_ALERT_ACTIVE_GAUGE.labels(feature=feature).set(0.0)
 
 
 def publish_drift_metrics(report: DriftEvaluationReport) -> None:
     """Update Prometheus gauges for Prometheus scrape & Grafana alerting."""
     DRIFT_SAMPLE_SIZE_GAUGE.set(float(report.sample_size))
     DRIFT_LAST_RUN_TIMESTAMP_GAUGE.set(time.time())
+    evaluated_names: set[str] = set()
     for feat in report.features:
+        evaluated_names.add(feat.feature_name)
         DRIFT_PSI_GAUGE.labels(feature=feat.feature_name).set(float(feat.psi_score))
         DRIFT_KS_PVALUE_GAUGE.labels(feature=feat.feature_name).set(float(feat.ks_pvalue))
         DRIFT_ALERT_ACTIVE_GAUGE.labels(feature=feat.feature_name).set(
             1.0 if feat.alert_triggered else 0.0
         )
+    # Reset gauges for any monitored feature omitted from this evaluation cycle
+    for feature in DEFAULT_MONITORED_FEATURES:
+        if feature not in evaluated_names:
+            DRIFT_PSI_GAUGE.labels(feature=feature).set(0.0)
+            DRIFT_KS_PVALUE_GAUGE.labels(feature=feature).set(1.0)
+            DRIFT_ALERT_ACTIVE_GAUGE.labels(feature=feature).set(0.0)
 
 
 def run_drift_check_once(
@@ -242,19 +263,20 @@ def run_drift_check_once(
     repo = repository or PostgresDriftRepository(settings.postgres_dsn)
     current_df, window_start, window_end = repo.fetch_recent_inferences(settings.drift_window_size)
 
+    if "model_version" in current_df.columns and not current_df["model_version"].isna().all():
+        model_version = str(current_df["model_version"].dropna().iloc[0])
+        current_df = current_df[current_df["model_version"] == model_version].reset_index(drop=True)
+    else:
+        model_version = settings.model_version
+
     if len(current_df) < min_samples:
         logger.info(
-            "Insufficient production samples (%d < %d); skipping drift evaluation.",
+            "Insufficient production samples (%d < %d) for model_version=%s; skipping drift evaluation.",
             len(current_df),
             min_samples,
+            model_version,
         )
         return None
-
-    model_version = (
-        str(current_df["model_version"].iloc[0])
-        if "model_version" in current_df.columns and not current_df["model_version"].isna().all()
-        else settings.model_version
-    )
 
     report = evaluate_drift(
         reference_df=ref_df,
@@ -289,6 +311,7 @@ def run_worker_loop(
     min_samples: int = 30,
 ) -> None:
     """Start Prometheus HTTP server (:8001) and run scheduled drift evaluation loop."""
+    init_drift_metrics()
     if not once:
         start_http_server(settings.drift_worker_port)
         logger.info(

@@ -23,7 +23,7 @@ class ThresholdConfig:
     false_block_cost: float = 15.0
     challenge_cost: float = 2.0
     challenge_catch_rate: float = 0.85
-    model_version: str = "lgbm-iforest-cal-v1.0.0"
+    model_version: str = "xgboost-iforest-sigmoid-v1.0.0"
 
     def to_dict(self) -> dict[str, float | str]:
         return asdict(self)
@@ -136,7 +136,7 @@ def optimize_decision_thresholds(
     challenge_catch_rate: float = 0.85,
     max_block_fpr: float = 0.01,
     max_challenge_fpr: float = 0.05,
-    model_version: str = "lgbm-iforest-cal-v1.0.0",
+    model_version: str = "xgboost-iforest-sigmoid-v1.0.0",
 ) -> ThresholdConfig:
     """Optimize `tau_block` and `tau_challenge` strictly on calibrated validation probabilities.
 

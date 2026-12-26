@@ -196,3 +196,54 @@ def test_drift_evaluator_handles_all_null_column_without_dropping_healthy_featur
     assert "anomaly_score" not in evaluated_names
     assert "amount" in evaluated_names
     assert report.sample_size == 300
+
+
+def test_drift_evaluator_drifted_feature_share_consistent_with_critical_alerts(
+    reference_baseline_df: pd.DataFrame,
+) -> None:
+    """drifted_feature_share must never be 0.0 when critical_alert_features is non-empty."""
+    cur = reference_baseline_df.sample(n=400, random_state=11).copy().reset_index(drop=True)
+    cur["tx_count_10m"] = 6.0
+
+    report = evaluate_drift(
+        reference_df=reference_baseline_df,
+        current_df=cur,
+        monitored_features=DEFAULT_MONITORED_FEATURES,
+        model_version="test-v1",
+    )
+    assert "tx_count_10m" in report.critical_alert_features
+    assert report.dataset_drift_detected is True
+    expected_min_share = len(report.critical_alert_features) / len(report.features)
+    assert report.drifted_feature_share >= expected_min_share - 1e-6
+
+
+def test_drift_worker_init_gauges_resets_omitted_and_scopes_model_version(
+    reference_baseline_df: pd.DataFrame,
+) -> None:
+    """init_drift_metrics seeds gauges; omitted features reset; window scopes to latest model_version."""
+    from src.drift.worker import FETCH_PRODUCTION_WINDOW_SQL, init_drift_metrics
+
+    assert "redis_fallback = FALSE" in FETCH_PRODUCTION_WINDOW_SQL
+
+    init_drift_metrics()
+    for feat in DEFAULT_MONITORED_FEATURES:
+        assert DRIFT_PSI_GAUGE.labels(feature=feat)._value.get() == 0.0
+        assert DRIFT_ALERT_ACTIVE_GAUGE.labels(feature=feat)._value.get() == 0.0
+
+    # Set a stale alert flag on anomaly_score, then run with anomaly_score all-NaN + mixed versions
+    DRIFT_ALERT_ACTIVE_GAUGE.labels(feature="anomaly_score").set(1.0)
+    cur = reference_baseline_df.sample(n=120, random_state=5).copy().reset_index(drop=True)
+    cur["anomaly_score"] = np.nan
+    cur["model_version"] = ["v2"] * 80 + ["v1"] * 40
+
+    repo = InMemoryDriftRepository(cur)
+    report = run_drift_check_once(
+        settings=Settings(drift_window_size=200),
+        repository=repo,
+        reference_df=reference_baseline_df,
+        min_samples=30,
+    )
+    assert report is not None
+    assert report.model_version == "v2"
+    assert report.sample_size == 80
+    assert DRIFT_ALERT_ACTIVE_GAUGE.labels(feature="anomaly_score")._value.get() == 0.0

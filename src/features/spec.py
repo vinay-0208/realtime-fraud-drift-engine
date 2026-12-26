@@ -100,11 +100,19 @@ def encode_entity_member(transaction_id: str, amount: float) -> str:
     return f"{transaction_id}:{float(amount):.8f}"
 
 
+def decode_entity_member(member: str | bytes) -> tuple[str, float]:
+    """Parse `(transaction_id, amount)` from a Redis ZSET member string or bytes."""
+    text = member.decode("utf-8") if isinstance(member, bytes) else str(member)
+    tx_id, amount_str = text.rsplit(":", 1)
+    amount = float(amount_str)
+    if not tx_id:
+        raise ValueError(f"Empty transaction_id in Redis ZSET member: {text!r}")
+    return tx_id, amount
+
+
 def decode_entity_member_amount(member: str | bytes) -> float:
     """Parse transaction amount from a Redis ZSET member string or bytes."""
-    text = member.decode("utf-8") if isinstance(member, bytes) else str(member)
-    _, amount_str = text.rsplit(":", 1)
-    return float(amount_str)
+    return decode_entity_member(member)[1]
 
 
 def compute_bayesian_mean(

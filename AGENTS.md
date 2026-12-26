@@ -46,6 +46,7 @@ Project-specific engineering contract for AI agents and contributors working on 
   - `fraud_score_latency_seconds` (Histogram, buckets tuned around 1ms–250ms)
   - `fraud_decision_outcomes_total` (Counter, labels: `decision`)
   - `fraud_redis_fallback_total` (Counter, labels: `reason`)
+  - `fraud_audit_write_failures_total` (Counter, labels: `reason`)
   - `fraud_drift_psi_score` (Gauge, labels: `feature`)
   - `fraud_drift_ks_pvalue` (Gauge, labels: `feature`)
   - `fraud_drift_alert_active` (Gauge, labels: `feature`)
@@ -57,7 +58,7 @@ Project-specific engineering contract for AI agents and contributors working on 
 - Deterministic RNG seeds (`42`) for synthetic data generation, training, and tests.
 
 ## 5. Verification Commands
-- **Validate Compose Config**: `docker compose config --quiet` (or `.\scripts\verify-m1.ps1`)
+- **Validate Compose Config**: `docker compose config --quiet` (or `.\scripts\validate-compose.ps1`)
 - **Feature Parity Tests**: `pytest tests/test_feature_parity.py -v`
 - **Chronological Training**: `python -m src.models.train` (or `make train` / `.\scripts\train.ps1`)
 - **API & Drift Tests**: `pytest tests/test_api.py tests/test_drift.py -v`

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 REQUIRED_CORE_COLUMNS: tuple[str, ...] = (
@@ -63,7 +64,12 @@ def validate_normalized_transactions(df: pd.DataFrame) -> pd.DataFrame:
     out["event_timestamp"] = pd.to_numeric(out["event_timestamp"], errors="raise").astype(
         "float64"
     )
+    if not np.isfinite(out["event_timestamp"].to_numpy()).all():
+        raise ValueError("Transaction event_timestamp values must be finite.")
+
     out["amount"] = pd.to_numeric(out["amount"], errors="raise").astype("float64")
+    if not np.isfinite(out["amount"].to_numpy()).all():
+        raise ValueError("Transaction amounts must be finite.")
     if (out["amount"] < 0).any():
         raise ValueError("Transaction amounts must be non-negative.")
 
@@ -72,7 +78,10 @@ def validate_normalized_transactions(df: pd.DataFrame) -> pd.DataFrame:
     out["merchant_category"] = out["merchant_category"].fillna("general").astype(str)
     out["device_id"] = out["device_id"].fillna("unknown_device").astype(str)
     out["device_type"] = out["device_type"].fillna("unknown").astype(str)
-    out["is_fraud"] = pd.to_numeric(out["is_fraud"], errors="raise").astype("int8")
+    out["is_fraud"] = pd.to_numeric(out["is_fraud"], errors="raise")
+    if not out["is_fraud"].isin([0, 1]).all():
+        raise ValueError("Transaction is_fraud labels must be binary (0 or 1).")
+    out["is_fraud"] = out["is_fraud"].astype("int8")
 
     # Enforce strict chronological ordering with deterministic tie-breaking
     out = out.sort_values(

@@ -360,3 +360,168 @@ def test_end_to_end_sub_50ms_p99_latency(trained_artifacts_dir: Path) -> None:
     p99 = float(np.percentile(latencies_ms, 99))
     assert p50 < 25.0, f"p50 latency too high: {p50:.2f}ms"
     assert p99 < 50.0, f"p99 latency exceeded 50ms SLA: p50={p50:.2f}ms, p95={p95:.2f}ms, p99={p99:.2f}ms"
+
+
+def test_preinitialized_prometheus_metrics_and_single_pass_calibration(
+    trained_artifacts_dir: Path,
+) -> None:
+    """Startup pre-initializes zero-rate counters and calibration runs base booster once."""
+    client, _, _ = _make_client(trained_artifacts_dir)
+    with client:
+        # Scrape BEFORE any /score request: canonical series must already exist
+        metrics_text = client.get("/metrics").text
+        assert 'fraud_decision_outcomes_total{decision="BLOCK"}' in metrics_text
+        assert 'fraud_score_requests_total{status="500"}' in metrics_text
+        assert 'fraud_redis_fallback_total{reason="corrupt_member"}' in metrics_text
+        assert 'fraud_audit_write_failures_total{reason="queue_full"}' in metrics_text
+        assert 'fraud_audit_write_failures_total{reason="db_error"}' in metrics_text
+
+        svc = client.app.state.scoring_service
+        x_sample = np.zeros((1, len(svc.preprocessor.feature_names)), dtype=np.float32)
+        expected_cal = float(svc.calibrated_model.calibrator.predict_proba(x_sample)[0, 1])
+
+        orig_predict_proba = svc.calibrated_model.base_estimator.predict_proba
+        calls = 0
+
+        def _counting_predict_proba(x: np.ndarray) -> np.ndarray:
+            nonlocal calls
+            calls += 1
+            return orig_predict_proba(x)
+
+        svc.calibrated_model.base_estimator.predict_proba = _counting_predict_proba
+        try:
+            _, actual_cal = svc.calibrated_model.predict_single_proba(x_sample)
+        finally:
+            svc.calibrated_model.base_estimator.predict_proba = orig_predict_proba
+
+        assert calls == 1
+        assert actual_cal == pytest.approx(expected_cal, abs=1e-12)
+
+
+def test_queued_postgres_audit_logger_non_blocking_and_failure_metrics() -> None:
+    """Queued PostgresAuditLogger never blocks callers and tracks queue_full/db_error failures."""
+    from src.api.audit import PostgresAuditLogger
+    from src.api.metrics import AUDIT_WRITE_FAILURES_TOTAL
+
+    logger_inst = PostgresAuditLogger(
+        dsn="postgresql://user:pass@127.0.0.1:5432/db",
+        queue_maxsize=2,
+        flush_timeout_sec=0.25,
+    )
+    # Simulate an open pool whose connection() raises immediately without network calls
+    fake_pool = MagicMock()
+    fake_pool.connection.side_effect = RuntimeError("simulated postgres pause")
+    logger_inst._pool = fake_pool
+
+    before_full = AUDIT_WRITE_FAILURES_TOTAL.labels(reason="queue_full")._value.get()
+    before_db = AUDIT_WRITE_FAILURES_TOTAL.labels(reason="db_error")._value.get()
+
+    t0 = time.perf_counter()
+    # Fill queue (size 2) + trigger 1 overflow without starting worker yet
+    logger_inst.write_audit_log({"transaction_id": "q1"})
+    logger_inst.write_audit_log({"transaction_id": "q2"})
+    logger_inst.write_audit_log({"transaction_id": "q3"})
+    enqueue_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert enqueue_ms < 20.0
+    assert AUDIT_WRITE_FAILURES_TOTAL.labels(reason="queue_full")._value.get() == before_full + 1.0
+
+    # Drain one record synchronously to confirm db_error metric increments cleanly
+    logger_inst._write_record_sync({"transaction_id": "q1"})
+    assert AUDIT_WRITE_FAILURES_TOTAL.labels(reason="db_error")._value.get() == before_db + 1.0
+
+    t_close = time.perf_counter()
+    logger_inst.close()
+    assert (time.perf_counter() - t_close) < 1.0
+
+
+def test_circuit_breaker_single_probe_half_open_and_stale_success_guard() -> None:
+    """Half-open state allows only one probe request and ignores stale pre-outage successes."""
+    from src.api.service import RedisCircuitBreaker
+
+    cb = RedisCircuitBreaker(failure_threshold=2, cooldown_sec=5.0)
+    assert cb.allow_request(now=100.0) is True
+    cb.record_failure(now=100.0)
+    cb.record_failure(now=100.0)
+    assert cb.allow_request(now=102.0) is False
+
+    # Stale success during active open window must NOT close the circuit
+    cb.record_success(now=102.0)
+    assert cb.allow_request(now=102.5) is False
+
+    # Cooldown expired -> exactly one half-open probe allowed; concurrent callers fail fast
+    assert cb.allow_request(now=105.0) is True
+    assert cb.allow_request(now=105.0) is False
+
+    # Failed probe re-opens circuit for another cooldown period
+    cb.record_failure(now=105.1)
+    assert cb.allow_request(now=108.0) is False
+
+    # Next cooldown expiry -> probe succeeds and closes circuit
+    assert cb.allow_request(now=110.2) is True
+    cb.record_success(now=110.3)
+    assert cb.allow_request(now=110.4) is True
+
+
+def test_input_bounds_and_dsn_escaping(trained_artifacts_dir: Path) -> None:
+    """Reject far-future/ancient timestamps and oversized features maps; escape DSN passwords."""
+    client, _, _ = _make_client(trained_artifacts_dir)
+    with client:
+        # Far-future clock skew (+1h > +300s limit)
+        r_future = client.post(
+            "/score",
+            json={
+                "transaction_id": "future_1",
+                "entity_id": "card_f",
+                "timestamp": time.time() + 3600.0,
+                "amount": 20.0,
+            },
+        )
+        assert r_future.status_code == 422
+
+        # Timestamp before 2000-01-01
+        r_old = client.post(
+            "/score",
+            json={
+                "transaction_id": "old_1",
+                "entity_id": "card_o",
+                "timestamp": 100.0,
+                "amount": 20.0,
+            },
+        )
+        assert r_old.status_code == 422
+
+        # Oversized features map (> 64 keys)
+        r_big = client.post(
+            "/score",
+            json={
+                "transaction_id": "big_1",
+                "entity_id": "card_b",
+                "timestamp": DEFAULT_START_TIMESTAMP,
+                "amount": 20.0,
+                "features": {f"k{i}": 1.0 for i in range(65)},
+            },
+        )
+        assert r_big.status_code == 422
+
+    # Special characters in Postgres password must be URL-encoded
+    settings = Settings(postgres_user="u@name", postgres_password="p@ss:w/rd#1")
+    assert settings.postgres_dsn.startswith("postgresql://u%40name:p%40ss%3Aw%2Frd%231@")
+
+
+def test_treeshap_compliance_descriptions_direction_alignment() -> None:
+    """Verify compliance descriptions never contradict SHAP direction or misstate ratios."""
+    from src.api.explainer import _format_compliance_description
+
+    below_avg = _format_compliance_description("ratio_to_30d_user_avg", 0.85, "increases_risk")
+    assert "above" not in below_avg
+    assert "0.85x" in below_avg
+
+    above_avg = _format_compliance_description("ratio_to_30d_user_avg", 3.50, "increases_risk")
+    assert "above 30-day entity average" in above_avg
+
+    low_merch_elev = _format_compliance_description("is_high_risk_merchant", 0.0, "increases_risk")
+    assert "increases risk" in low_merch_elev
+
+    neutral = _format_compliance_description("V12", 0.0, "decreases_risk", shap_impact=0.0)
+    assert "neutral impact" in neutral

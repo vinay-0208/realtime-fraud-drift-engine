@@ -15,7 +15,7 @@ groups:
       - alert: FraudBlockRateSpike
         expr: >
           (
-            sum(rate(fraud_decision_outcomes_total{decision="BLOCK"}[15m]))
+            (sum(rate(fraud_decision_outcomes_total{decision="BLOCK"}[15m])) or vector(0))
             /
             clamp_min(sum(rate(fraud_decision_outcomes_total[15m])), 1e-9)
           ) > 0.03
@@ -31,7 +31,7 @@ groups:
         expr: >
           sum(rate(fraud_decision_outcomes_total[15m])) > 0.1
           and
-          sum(rate(fraud_decision_outcomes_total{decision="BLOCK"}[15m])) == 0
+          (sum(rate(fraud_decision_outcomes_total{decision="BLOCK"}[15m])) or vector(0)) == 0
         for: 15m
         labels:
           severity: warning

@@ -7,7 +7,7 @@ Production-grade ML scoring and observability system built for **sub-50ms p99 pa
 | **Holdout Test PR-AUC** (`0.175%` fraud rate) | `>= 0.84` | **`0.9082`** (`ROC-AUC = 0.9999`) |
 | **Holdout Recall @ `<= 1%` FPR** | Maximize | **`1.0000`** (`Block FPR = 0.0111%`) |
 | **Probability Calibration** (Holdout Test) | Calibrated posteriors | **`Brier = 0.000255`**, **`ECE = 0.000274`** |
-| **Offline-vs-Online Feature Parity** | `< 1e-6` skew | **`max_abs_diff = 9.66e-13`** (`8/8` parity tests pass) |
+| **Offline-vs-Online Feature Parity** | `< 1e-6` skew | **`max_abs_diff = 9.66e-13`** (`11/11` parity & guardrail tests pass) |
 | **Server Scoring Latency (`POST /score` + TreeSHAP)** | `< 50ms` p99 (`0%` 5xx) | **`16.55ms`–`29.18ms` p99** (`0.00%` HTTP 5xx) |
 | **Automated Drift Detection** (`PSI > 0.25`, `KS p < 0.01`) | Alert on shift | **9/9 drifted features flagged `CRITICAL`** in live PostgreSQL -> Grafana loop |
 
@@ -77,7 +77,7 @@ flowchart TB
 ```bash
 make train          # Trains chronologically inside Python 3.11 container -> persists ./artifacts/
 make up             # Creates .env if missing, builds & launches all 6 services
-make test           # Runs all 21 pytest suites inside fraud-engine:py311
+make test           # Runs all 33 pytest suites inside fraud-engine:py311
 make test-load      # Runs async load benchmark verifying < 50ms p99 latency
 make inject-drift   # Injects covariate shift and verifies PSI > 0.25 alerts
 ```
@@ -86,7 +86,7 @@ make inject-drift   # Injects covariate shift and verifies PSI > 0.25 alerts
 ```powershell
 .\scripts\train.ps1                                              # Chronological training -> ./artifacts/
 .\scripts\up.ps1                                                 # Launch Redis, Postgres, API, Drift Worker, Prometheus, Grafana
-.\scripts\test.ps1                                               # Run full 21-test suite inside fraud-engine:py311
+.\scripts\test.ps1                                               # Run full 33-test suite inside fraud-engine:py311
 .\scripts\test-load.ps1 --url http://localhost:8000 --requests 200 --concurrency 4
 .\scripts\inject-drift.ps1 --url http://localhost:8000 --count 500
 ```
@@ -205,9 +205,9 @@ Injecting 4x transaction amount inflation and 10-minute burst velocity surges vi
 | `tx_count_1h` | 12.5721 | 6.0647 | `< 1e-6` | `CRITICAL` | **True** |
 | `tx_amount_sum_1h` | 13.6266 | 7.0614 | `< 1e-6` | `CRITICAL` | **True** |
 | `anomaly_score` | 23.0452 | 13.7485 | `< 1e-6` | `CRITICAL` | **True** |
-| `risk_score` | 12.4338 | 12.4338 | `< 1e-6` | `CRITICAL` | **True** |
+| `risk_score` | 12.4338 | 12.4338* | `< 1e-6` | `CRITICAL` | **True** |
 
-During live drift injection, the rolling `BLOCK` rate jumped to `~32%`, immediately triggering Prometheus `FraudBlockRateSpike` alongside `fraud_drift_alert_active = 1.0` across all 9 monitored features.
+*(Both `N=1,000` standalone and `N=722` live runs saturated the top reference quantile bin at `100%` mass, producing the identical upper-bin PSI ceiling `12.4338`.)* During live drift injection, the rolling `BLOCK` rate jumped to `~32%`, immediately triggering Prometheus `FraudBlockRateSpike` alongside `fraud_drift_alert_active = 1.0` across all 9 monitored features.
 
 ---
 
@@ -218,8 +218,8 @@ Every failure mode below was explicitly engineered against, verified in automate
 | Failure Mode | Root Cause & Observed Impact | Implemented Engineering Guardrail | Verification Proof |
 |---|---|---|---|
 | **1. Cold-Start Entities & Division-by-Zero (`ratio_to_30d_user_avg`)** | New cards/accounts have empty Redis ZSETs (`tx_count_30d == 0`) or sub-dollar prior averages, causing `ZeroDivisionError`, `NaN`, or artificial ratio explosions (`amount / 0.05`) that trigger false-positive customer blocks. | Shared `FeatureSpec` in `src/features/spec.py` computes a Bayesian-smoothed rolling mean anchored to the Train-split median prior `mu_0` (`compute_bayesian_mean`), enforces an `epsilon = 1.0` denominator floor (`amount / max(tx_amount_avg_30d, 1.0)`), and emits explicit cold-start sentinels (`is_cold_start = 1.0`, `ratio_to_30d_user_avg = 1.0`, `time_since_last_tx_sec = 2592000.0`) identically offline and online. | `tests/test_feature_parity.py::test_cold_start_and_ratio_floor_guardrails` |
-| **2. Redis Timeout / Cache Eviction Spike** | Under network jitter or Redis memory pressure, synchronous feature lookups stall FastAPI workers and blow past the 50ms p99 SLA, or crash payment authorization with HTTP 500. | Enforced strict `socket_timeout=8ms` (`REDIS_SOCKET_TIMEOUT_MS=8.0`, `retry_on_timeout=False`) on the Redis connection pool (`src/features/online.py`) wrapped by `RedisCircuitBreaker` (`src/api/service.py`: 5 consecutive failures open a 5s fail-fast window). On timeout or open breaker, inference gracefully degrades to `cold_start_velocity_features()`, increments `fraud_redis_fallback_total{reason=...}`, and always returns HTTP 200. | `tests/test_api.py::test_redis_timeout_fallback_and_circuit_breaker` |
-| **3. Batch vs. Streaming Timestamp Tie-Breaking, Out-of-Order Events & Duplicate Retries** | Payment gateway network retries submit identical `transaction_id` payloads twice within 200ms, inflating `tx_count_10m` and causing self-blocks; simultaneous or late-arriving timestamps cause silent skew between Pandas batch windows and Redis ZSETs. | Enforced strictly causal half-open intervals `[t - dt, t)` in both engines (`np.searchsorted(..., side="left")` in `src/features/offline.py` and `ZRANGEBYSCORE key (t-dt) (t` in `src/features/online.py`), encoded Redis members as `{transaction_id}:{amount:.8f}` for uniqueness and `< 1e-6` precision, and added a 60-second `idem:{transaction_id}` cache returning cached decisions without mutating velocity ZSETs. | `tests/test_feature_parity.py` (tie-breaking, out-of-order, idempotency) & `tests/test_api.py::test_idempotency_retry_prevents_velocity_double_counting` |
+| **2. Redis Timeout / Cache Eviction & PostgreSQL Pause** | Under network jitter, Redis memory pressure, or a paused PostgreSQL container (`SIGSTOP`), synchronous feature lookups or blocking `BackgroundTasks` DB writes stall FastAPI workers and blow past the 50ms p99 SLA. | Enforced strict `socket_timeout=8ms` and `socket_connect_timeout=20ms` (`retry_on_timeout=False`) on the Redis scoring pool (`src/features/online.py`) wrapped by a thread-safe single-probe half-open `RedisCircuitBreaker` (`src/api/service.py`: 5 consecutive failures open a 5s fail-fast window), plus a non-blocking bounded `queue.Queue(maxsize=4096)` daemon writer for PostgreSQL audits (`src/api/audit.py`) with `fraud_audit_write_failures_total` telemetry. | `tests/test_api.py::test_redis_timeout_fallback_and_circuit_breaker` & `test_queued_postgres_audit_logger_non_blocking_and_failure_metrics` |
+| **3. Batch vs. Streaming Timestamp Tie-Breaking, Out-of-Order Events & Duplicate Retries** | Payment gateway network retries submit identical `transaction_id` payloads concurrently or after the 60s cache TTL, inflating `tx_count_10m` and causing self-blocks; simultaneous or late-arriving timestamps cause silent skew between Pandas batch windows and Redis ZSETs. | Enforced strictly causal half-open intervals `[t - dt, t)` in both engines (`np.searchsorted(..., side="left")` in `src/features/offline.py` and `ZRANGEBYSCORE key (t-dt) (t` in `src/features/online.py`), encoded Redis members as `{transaction_id}:{amount:.8f}` with `ZADD NX`, self-`transaction_id` exclusion in window counts, and a 60-second `SET ... NX` `idem:{transaction_id}` cache returning cached decisions without mutating velocity ZSETs. | `tests/test_feature_parity.py` (tie-breaking, out-of-order, post-TTL retry parity) & `tests/test_api.py::test_idempotency_retry_prevents_velocity_double_counting` |
 | **4. Single-Row Multi-Thread Overhead & Module Double-Import in Workers** | Discovered during live verification: `IsolationForest(n_jobs=-1)` incurred joblib dispatch overhead on single-row scoring, and eager `worker` imports in `src/drift/__init__.py` caused Prometheus `CollectorRegistry` duplicate-metric crashes under `python -m src.drift.worker`. | Set `isolation_forest.n_jobs = 1` and `base_booster.set_params(n_jobs=1)` post-fit (`src/models/features_pipeline.py`, `src/api/service.py`) and switched `src/drift/__init__.py`, `src/models/__init__.py`, and `src/features/__init__.py` to lazy `__getattr__` exports. | Verified `avg=11.88ms`, `p99=16.55ms` and clean healthy `fraud-drift-worker` startup |
 
 ---
@@ -240,7 +240,7 @@ realtime-fraud-drift-engine/
 │   ├── prometheus/                 # Scrape configs (api:8000, drift-worker:8001) + 7 SLA/business/drift alert rules
 │   └── grafana/                    # Auto-provisioned Prometheus datasource + 7-panel overview dashboard JSON
 ├── scripts/                        # PowerShell lifecycle wrappers + load_test.py + simulate_drift.py
-├── tests/                          # 21 pytest tests (parity, training, API, drift) + k6 load test suite
+├── tests/                          # 33 pytest tests (parity, training, API, drift) + k6 load test suite
 ├── artifacts/                      # Persisted model bundle, thresholds, reference Parquet baseline & evaluation reports
 ├── Dockerfile                      # Python 3.11-slim + libgomp1 + uv + xgboost-cpu
 ├── docker-compose.yml              # 6-service orchestration on fraud-net with healthchecks & persistent volumes
